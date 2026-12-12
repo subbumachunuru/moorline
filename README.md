@@ -20,15 +20,36 @@ warn  src/flask/sansio/blueprints.py: note "Blueprints may register more than on
 
 ## Quick start
 
-You need git, and Go 1.22 or later to install from source.
+You need git. Install `moor` in one of two ways.
+
+**With Go** (1.22 or later):
 
 ```sh
 go install github.com/subbumachunuru/moorline/cmd/moor@latest
+```
+
+If `moor` is not found afterwards, add `$(go env GOPATH)/bin` to your `PATH`.
+
+**Without Go**, on macOS or Linux, download the latest [release](https://github.com/subbumachunuru/moorline/releases/latest):
+
+```sh
+os=$(uname -s | tr A-Z a-z); arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fL "https://github.com/subbumachunuru/moorline/releases/latest/download/moor-$os-$arch.tar.gz" | tar -xz
+mkdir -p ~/.local/bin && mv moor ~/.local/bin/
+```
+
+If `moor` is not found afterwards, add `~/.local/bin` to your `PATH`. On Windows, download `moor-windows-amd64.tar.gz` (or `arm64`), unpack it, and put `moor.exe` in a folder on your `PATH`. Each release has a `SHA256SUMS` file to check downloads against.
+
+The binaries are not signed by Apple, so macOS may block one that you download in a browser. The commands above avoid that.
+
+Then set up your repo:
+
+```sh
 cd your-repo
 moor init
 ```
 
-`moor init` connects the agents it finds in the repo and prints an overview. To choose agents yourself, run `moor install claude`, `cursor`, `gemini`, `copilot`, `agents` (anything that reads `AGENTS.md`) or `all`. Restart your agent afterwards. If `moor` is not found, add `$(go env GOPATH)/bin` to your `PATH`.
+`moor init` connects the agents it finds in the repo and prints an overview. To choose agents yourself, run `moor install claude`, `cursor`, `gemini`, `copilot`, `agents` (anything that reads `AGENTS.md`) or `all`. Restart your agent afterwards.
 
 | Agent | Instructions | MCP tools | Hooks |
 | --- | --- | --- | --- |
