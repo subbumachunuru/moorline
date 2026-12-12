@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>moorline map</title>
+<style>
+:root { --bg:#f6f7f7; --panel:#fff; --ink:#16211f; --dim:#5c6b68; --line:#d9dfde; --edge:rgba(40,70,66,.16); --hot:#c2410c; --accent:#0f766e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#101716; --panel:#182220; --ink:#e5ecea; --dim:#93a3a0; --line:#2a3735; --edge:rgba(170,210,203,.14); --hot:#fb923c; --accent:#5eead4; } }
+* { box-sizing:border-box }
+body { margin:0; height:100vh; display:grid; grid-template-columns:1fr 340px; background:var(--bg); color:var(--ink); font:14px/1.5 system-ui,sans-serif }
+canvas { width:100%; height:100%; display:block; cursor:grab }
+#stage { position:relative; min-width:0; overflow:hidden }
+aside { background:var(--panel); border-left:1px solid var(--line); padding:20px; overflow:auto }
+h1 { font-size:17px; margin:0 } h2 { font-size:13px; margin:22px 0 6px; color:var(--dim); font-weight:600 }
+p { margin:4px 0 } .dim { color:var(--dim) }
+input { width:100%; margin-top:14px; padding:8px 10px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px }
+input:focus-visible, button:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+button { display:block; width:100%; text-align:left; font:12px/1.5 ui-monospace,Menlo,monospace; color:inherit; background:none; border:0; padding:3px 4px; border-radius:4px; cursor:pointer; overflow-wrap:anywhere }
+button:hover { background:var(--bg) } button span { color:var(--dim) }
+.note { border-top:1px solid var(--line); padding:8px 0 } .stale { color:var(--hot) }
+#key { position:absolute; left:14px; bottom:12px; max-width:60%; font-size:12px; color:var(--dim) }
+#key span { display:inline-block; white-space:nowrap; margin-right:12px }
+#key i { display:inline-block; width:9px; height:9px; border-radius:50%; margin:0 5px 0 0 }
+@media (max-width:760px) { body { grid-template-columns:1fr; grid-template-rows:55vh auto; height:auto } aside { border-left:0; border-top:1px solid var(--line) } }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c"></canvas><div id="key"></div></div>
+<aside>
+  <h1 id="name"></h1>
+  <p class="dim" id="stats"></p>
+  <input id="q" type="search" placeholder="Filter files" aria-label="Filter files">
+  <div id="detail"></div>
+</aside>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id), css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const palette = ['#0f9a8c','#d97706','#4f7fd9','#b4509b','#6b9e2f','#c8553d','#7a6fd0','#8a8f3a'];
+const folders = [...new Set(D.files.map(f => f.group))];
+const count = {}; D.files.forEach(f => count[f.group] = (count[f.group]||0)+1);
+folders.sort((a,b) => count[b]-count[a]);
+const color = g => { const i = folders.indexOf(g); return i < palette.length ? palette[i] : '#8b9694' };
+$('name').textContent = D.name;
+$('stats').textContent = `${D.total} files, ${D.symbols} symbols, ${D.notes.length} notes` + (D.total > D.files.length ? `. Showing the ${D.files.length} most connected.` : '');
+folders.slice(0, palette.length).forEach(g => { const s = document.createElement('span'), i = document.createElement('i'); i.style.background = color(g); s.append(i, g); $('key').append(s, ' ') });
+
+const N = D.files.map((f,i) => { const a = folders.indexOf(f.group)/folders.length*6.283, r = 260+(i*37%120);
+  return {...f, i, x:Math.cos(a)*r+(i*53%90), y:Math.sin(a)*r+(i*31%90), vx:0, vy:0, r:3+Math.min(14, Math.sqrt(f.users)*2.2)} });
+const E = D.edges.map(([a,b]) => [N[a],N[b]]);
+const cv = $('c'), g = cv.getContext('2d');
+let W,H,scale=1,ox=0,oy=0,sel=null,hover=null,filter='',heat=1;
+
+function step() {
+  for (let i=0;i<N.length;i++) { const a=N[i];
+    for (let j=i+1;j<N.length;j++) { const b=N[j]; let dx=a.x-b.x, dy=a.y-b.y, d=dx*dx+dy*dy+20;
+      if (d>90000) continue; const f=700/d*heat; dx*=f/8; dy*=f/8; a.vx+=dx; a.vy+=dy; b.vx-=dx; b.vy-=dy }
+    a.vx -= a.x*.0035*heat; a.vy -= a.y*.0035*heat }
+  for (const [a,b] of E) { const dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy)||1, f=(d-70)*.006*heat/Math.sqrt(1+Math.min(a.users+a.deps,b.users+b.deps)/4);
+    a.vx+=dx/d*f*8; a.vy+=dy/d*f*8; b.vx-=dx/d*f*8; b.vy-=dy/d*f*8 }
+  for (const n of N) { n.vx*=.72; n.vy*=.72; n.x+=Math.max(-12,Math.min(12,n.vx)); n.y+=Math.max(-12,Math.min(12,n.vy)) }
+  heat*=.988;
+}
+function fit() { const xs=N.map(n=>n.x), ys=N.map(n=>n.y), x0=Math.min(...xs), x1=Math.max(...xs), y0=Math.min(...ys), y1=Math.max(...ys);
+  scale=Math.min(W/(x1-x0+120), H/(y1-y0+120), 2); ox=W/2-(x0+x1)/2*scale; oy=H/2-(y0+y1)/2*scale }
+function size() { const r=$('stage').getBoundingClientRect(), k=devicePixelRatio||1; W=r.width; H=r.height; cv.width=W*k; cv.height=H*k; g.setTransform(k,0,0,k,0,0); fit(); draw() }
+function draw() {
+  g.clearRect(0,0,W,H); g.save(); g.translate(ox,oy); g.scale(scale,scale);
+  const focus = sel||hover, near = new Set(); if (focus) { near.add(focus); E.forEach(([a,b]) => { if(a===focus) near.add(b); if(b===focus) near.add(a) }) }
+  const shown = n => (!filter || n.path.toLowerCase().includes(filter)) && (!focus || near.has(n));
+  g.lineWidth=1/scale;
+  for (const [a,b] of E) { const on = focus && (a===focus||b===focus); if (focus && !on) continue; g.globalAlpha = on ? 1 : Math.max(.18, Math.min(1, 700/E.length)); g.strokeStyle = on ? css('--accent') : css('--edge'); g.beginPath(); g.moveTo(a.x,a.y); g.lineTo(b.x,b.y); g.stroke() }
+  for (const n of N) { g.globalAlpha = shown(n)?1:.12; g.fillStyle=color(n.group); g.beginPath(); g.arc(n.x,n.y,n.r,0,7); g.fill();
+    if (n.notes) { g.lineWidth=2/scale; g.strokeStyle=n.stale?css('--hot'):css('--ink'); g.stroke() } }
+  g.fillStyle=css('--ink'); g.font=`${11/scale}px system-ui`; g.textAlign='center';
+  const placed = [], h = 13/scale;
+  for (const n of focus ? [focus, ...N] : N) { // most connected first, so those keep their labels
+    if (!(focus ? near.has(n) : filter ? shown(n) : n.rank<24)) continue;
+    const t = n.path.split('/').slice(-2).join('/'), w = g.measureText(t).width/2+3/scale, x = n.x, y = n.y-n.r-4/scale;
+    if (placed.some(p => Math.abs(p.x-x) < p.w+w && Math.abs(p.y-y) < h)) continue;
+    placed.push({x, y, w}); g.fillText(t, x, y) }
+  g.restore(); g.globalAlpha=1;
+}
+function at(e) { const r=cv.getBoundingClientRect(), x=(e.clientX-r.left-ox)/scale, y=(e.clientY-r.top-oy)/scale; let best=null, bd=(14/scale)**2; for (const n of N) { const d=(n.x-x)**2+(n.y-y)**2; if (d<Math.max(bd,n.r*n.r)) { best=n; bd=d } } return best }
+let drag=null;
+cv.onpointerdown = e => { drag={x:e.clientX,y:e.clientY,ox,oy,moved:false}; cv.setPointerCapture(e.pointerId) };
+cv.onpointermove = e => { if (drag) { if (Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>4) drag.moved=true; ox=drag.ox+e.clientX-drag.x; oy=drag.oy+e.clientY-drag.y; draw() } else { const h=at(e); if (h!==hover) { hover=h; cv.style.cursor=h?'pointer':'grab'; draw() } } };
+cv.onpointerup = e => { if (drag && !drag.moved) pick(at(e)); drag=null };
+cv.onwheel = e => { e.preventDefault(); const r=cv.getBoundingClientRect(), x=e.clientX-r.left, y=e.clientY-r.top, k=Math.exp(-e.deltaY*.0015), s=Math.max(.1,Math.min(6,scale*k)); ox=x-(x-ox)*s/scale; oy=y-(y-oy)*s/scale; scale=s; draw() };
+const el = (t,c,x) => { const n=document.createElement(t); if(c) n.className=c; if(x!=null) n.textContent=x; return n };
+function rows(title, list, info) { if (!list.length) return; $('detail').append(el('h2','',title)); list.slice(0,14).forEach(n => { const b=el('button','',n.path+' '); if (info) b.append(el('span','',info(n))); b.onclick=()=>pick(n); $('detail').append(b) }); if (list.length>14) $('detail').append(el('p','dim',`and ${list.length-14} more`)) }
+function note(n) { const d=el('div','note'); d.append(el('div','',n.title)); d.append(el('div',n.ok?'dim':'stale',`${n.type}, ${n.state}`)); if (n.body) d.append(el('p','dim',n.body)); $('detail').append(d) }
+function pick(n) { sel = n===sel?null:n; $('detail').textContent='';
+  if (sel) { $('detail').append(el('h2','',sel.path)); $('detail').append(el('p','dim',`${sel.lines} lines, ${sel.syms} symbols, changed in ${sel.commits} recent commits`));
+    D.notes.filter(x => x.files.includes(sel.path)).forEach(note);
+    rows('Used by', E.filter(e=>e[1]===sel).map(e=>e[0])); rows('Uses', E.filter(e=>e[0]===sel).map(e=>e[1])) }
+  else { rows('Risky to change: used a lot and changed often', [...N].filter(n=>n.users&&n.commits).sort((a,b)=>b.users*b.commits-a.users*a.commits).slice(0,8), n=>`${n.users} users, ${n.commits} commits`);
+    if (D.notes.length) { $('detail').append(el('h2','','Notes')); D.notes.forEach(note) } }
+  draw() }
+$('q').oninput = e => { filter=e.target.value.toLowerCase(); draw() };
+addEventListener('resize', size); matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+for (let i=0;i<(N.length>250?140:260);i++) step();
+size(); pick(null);
+</script>
+</body>
+</html>
