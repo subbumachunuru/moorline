@@ -33,8 +33,14 @@ Find your way
   moor impact <Symbol|path>    what a change would reach, and the tests to run
   moor overview                the shape of the project
 
+Find the corner cases
+  moor plan "<feature>"        what to get right, before any code is written
+  moor review [branch|commit]  rate a change, and say where to look and what to ask
+  moor review --pr <number>    the same for a pull request, without checking it out
+
 Finish the change
-  moor check                   broken rules, missed callers, copied code, stale notes
+  moor check                   removed checks, lost errors, flipped limits, missed places,
+                               secrets, broken rules, copied code, stale notes
   moor peers                   other branches and worktrees changing the same code
 
 Keep what the code cannot say
@@ -49,10 +55,12 @@ Set up
 
 Look closer
   moor eval                    score moorline on this repo's own history
+  moor eval --checks           how often moor check speaks up about past commits
+  moor eval --mistakes         plant mistakes in this code and count those it sees
   moor view                    write an interactive map and print where it is
   moor version
 
-Add --json to context, impact, check and peers for machines, and -h for a command's options.
+Add --json to context, plan, review, impact, check and peers for machines, and -h for a command's options.
 `
 
 // errFindings makes check exit with 1 without printing more.
@@ -242,6 +250,75 @@ func run(args []string, out io.Writer) error {
 			return errFindings
 		}
 		return nil
+	case "review":
+		var t work.Target
+		fs.StringVar(&t.Base, "base", "", "revision to compare with (default: where this branch left the main branch)")
+		fs.IntVar(&t.PR, "pr", 0, "review this pull request of origin without checking it out")
+		fs.StringVar(&t.Coverage, "coverage", "", "lcov, Go, Cobertura or JaCoCo report (default: a fresh one in its usual place)")
+		most := fs.Int("max", 12, "most changes to list")
+		asJSON := fs.Bool("json", false, "print JSON")
+		failOn := fs.String("fail-on", "", "exit with 1 from this risk up: medium, high or critical")
+		asMarkdown := fs.Bool("markdown", false, "print a pull request comment")
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		if *asJSON && *asMarkdown {
+			return errors.New("choose --json or --markdown, not both")
+		}
+		bad := false
+		fs.Visit(func(f *flag.Flag) { bad = bad || f.Name == "pr" && t.PR <= 0 })
+		if bad {
+			return fmt.Errorf("%d is not a pull request number", t.PR)
+		}
+		levels := map[string]int{"low": 0, "medium": 1, "high": 2, "critical": 3}
+		limit, ok := levels[*failOn]
+		if !ok && *failOn != "" {
+			return fmt.Errorf("unknown risk %q: use medium, high or critical", *failOn)
+		}
+		if len(pos) > 1 {
+			return errors.New("name one branch or commit")
+		}
+		if len(pos) == 1 {
+			t.Rev = pos[0]
+		}
+		_, rv, err := work.Reviewed(".", t)
+		if err != nil {
+			return err
+		}
+		switch {
+		case *asJSON:
+			if err := printJSON(out, rv); err != nil {
+				return err
+			}
+		case *asMarkdown:
+			fmt.Fprint(out, rv.Markdown(*most))
+		default:
+			fmt.Fprint(out, rv.Text(*most))
+		}
+		if ok && levels[rv.Risk] >= limit {
+			return errFindings
+		}
+		return nil
+	case "plan":
+		asJSON := fs.Bool("json", false, "print JSON")
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) == 0 {
+			return errors.New(`say what you want to build, for example: moor plan "let users cancel an order"`)
+		}
+		p, err := open()
+		if err != nil {
+			return err
+		}
+		pl := p.Plan(strings.Join(pos, " "))
+		if *asJSON {
+			return printJSON(out, pl)
+		}
+		fmt.Fprint(out, pl.Text())
+		return nil
 	case "peers":
 		asJSON := fs.Bool("json", false, "print JSON")
 		if _, err := parse(fs, args); err != nil {
@@ -295,8 +372,17 @@ func run(args []string, out io.Writer) error {
 		n := fs.Int("n", 100, "how many past commits to test")
 		skip := fs.Int("skip", 0, "leave out the newest commits")
 		misses := fs.Bool("misses", false, "list commits where nothing right was found")
+		checks := fs.Bool("checks", false, "count what moor check says about past commits, most of it false alarms")
+		mistakes := fs.Bool("mistakes", false, "plant mistakes in this code, one at a time, and count those moor check sees")
+		show := fs.String("show", "", "with --checks, list every finding of this kind")
 		if _, err := parse(fs, args); err != nil {
 			return err
+		}
+		if *mistakes {
+			return plant(*n, *misses, out)
+		}
+		if *checks || *show != "" {
+			return noise(*n, *skip, *show, out)
 		}
 		return eval(*n, *skip, *misses, out)
 	case "view":
@@ -653,5 +739,63 @@ func eval(n, skip int, misses bool, out io.Writer) error {
 			fmt.Fprintln(out, "  "+w)
 		}
 	}
+	return nil
+}
+
+func noise(n, skip int, show string, out io.Writer) error {
+	r, err := gitx.Open(".")
+	if err != nil {
+		return err
+	}
+	res, err := evalx.Checks(r, n, skip)
+	if err != nil {
+		return err
+	}
+	if show != "" {
+		for _, k := range res.Kinds {
+			for _, s := range k.Samples {
+				if k.Name == show {
+					fmt.Fprintln(out, s)
+				}
+			}
+		}
+		return nil
+	}
+	fmt.Fprintf(out, "moor check on %d past commits. %d of them get no warning.\n\n", res.Commits, res.Quiet)
+	fmt.Fprintf(out, "%-12s %-6s %9s %9s\n", "", "level", "commits", "findings")
+	for _, k := range res.Kinds {
+		fmt.Fprintf(out, "%-12s %-6s %8.0f%% %9d\n", k.Name, k.Level, float64(k.Commits)*100/float64(max(1, res.Commits)), k.Reports)
+	}
+	return nil
+}
+
+func plant(n int, misses bool, out io.Writer) error {
+	r, err := gitx.Open(".")
+	if err != nil {
+		return err
+	}
+	ms, err := evalx.Mistakes(r, n)
+	if err != nil {
+		return err
+	}
+	seen, all := 0, 0
+	line := func(m evalx.Mistake) {
+		fmt.Fprintf(out, "%-26s %4d of %4d  %3.0f%%\n", m.Name, m.Seen, m.Planted, float64(m.Seen)*100/float64(max(1, m.Planted)))
+		for _, x := range m.Missed {
+			if misses {
+				fmt.Fprintln(out, "    missed", x)
+			}
+		}
+	}
+	for _, m := range ms {
+		line(m)
+		seen, all = seen+m.Seen, all+m.Planted
+	}
+	line(evalx.Mistake{Name: "all planted", Seen: seen, Planted: all})
+	undone, err := evalx.Undone(r, n)
+	if err != nil {
+		return err
+	}
+	line(*undone)
 	return nil
 }

@@ -38,6 +38,8 @@ type toolArgs struct {
 	Anchors []string `json:"anchors"`
 	Terms   []string `json:"terms"`
 	ID      string   `json:"id"`
+	PR      int      `json:"pr"`
+	dir     string
 }
 
 func schema(required string, props map[string]any) map[string]any {
@@ -82,7 +84,24 @@ var tools = []tool{
 			}
 			return im.Text(), nil
 		}},
-	{"moor_check", "Review the current change before finishing: project rules, callers that were missed, copied code, and notes that are no longer true.",
+	{"moor_plan", "List the corner cases of a feature before writing it: what the code it touches already handles and what it does not, values that need a decision, bugs fixed there before, and tests to extend.",
+		schema("request", map[string]any{"request": str("what to build or change, in plain words")}),
+		func(p *work.Project, a toolArgs) (string, error) {
+			if strings.TrimSpace(a.Request) == "" {
+				return "", errors.New("say what to build")
+			}
+			return p.Plan(a.Request).Text(), nil
+		}},
+	{"moor_review", "Rate a change and show where to look: removed checks, lost error handling, moved limits, places that were not updated, missing tests, and a question for each risky line. Works on the current branch, another branch, a commit or a pull request.",
+		schema("", map[string]any{"target": str("branch or commit, default the current work"), "pr": num("pull request number at origin"), "base": str("revision to compare with, default the main branch")}),
+		func(p *work.Project, a toolArgs) (string, error) {
+			_, rv, err := work.Reviewed(a.dir, work.Target{Rev: a.Target, PR: a.PR, Base: a.Base})
+			if err != nil {
+				return "", err
+			}
+			return rv.Text(12), nil
+		}},
+	{"moor_check", "Check the current change before finishing: removed checks, lost error handling, project rules, callers and values that were missed, secrets, copied code, and notes that are no longer true.",
 		schema("", map[string]any{"base": str("revision to compare with, default the main branch")}),
 		func(p *work.Project, a toolArgs) (string, error) {
 			base, err := work.Base(p.Repo, a.Base)
@@ -219,7 +238,7 @@ func handle(dir string, line []byte) map[string]any {
 			"protocolVersion": a.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "moorline", "version": index.Version},
-			"instructions":    "Call moor_context at the start of a task, moor_impact before changing a signature, and moor_check before finishing.",
+			"instructions":    "Call moor_context at the start of a task, moor_plan before building a feature, moor_impact before changing a signature, and moor_check before finishing. Use moor_review to review a branch or pull request.",
 		})
 	case "ping":
 		return reply(q.ID, "result", map[string]any{})
@@ -265,5 +284,6 @@ func call(dir string, t tool, raw json.RawMessage) (text string, err error) {
 	if err != nil {
 		return "", err
 	}
+	a.dir = dir
 	return t.run(p, a)
 }

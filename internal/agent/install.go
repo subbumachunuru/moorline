@@ -11,6 +11,17 @@ import (
 //go:embed guide.md
 var guide string
 
+// reviewCommand is the /moor-review command for Claude Code: rate, let the
+// user pick models, review independently, verify, report.
+//
+//go:embed review.md
+var reviewCommand string
+
+const (
+	commandFile = ".claude/commands/moor-review.md"
+	commandMark = "<!-- Written by moorline."
+)
+
 const (
 	beginMark = "<!-- moorline:begin -->"
 	endMark   = "<!-- moorline:end -->"
@@ -89,9 +100,24 @@ func Install(root string, names []string, remove bool) ([]string, error) {
 			if err := write(".claude/settings.json", func(old []byte) ([]byte, error) { return editHooks(old, remove) }); err != nil {
 				return wrote, err
 			}
+			if err := write(commandFile, func(old []byte) ([]byte, error) { return editCommand(old, remove), nil }); err != nil {
+				return wrote, err
+			}
 		}
 	}
 	return wrote, nil
+}
+
+// editCommand writes or removes the review command, and leaves one that
+// somebody made their own.
+func editCommand(old []byte, remove bool) []byte {
+	if old != nil && !strings.Contains(string(old), commandMark) {
+		return old
+	}
+	if remove {
+		return nil
+	}
+	return []byte(reviewCommand)
 }
 
 func editGuide(old string, remove bool) ([]byte, error) {

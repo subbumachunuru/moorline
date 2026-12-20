@@ -36,7 +36,7 @@ func TestChangesWithAwkwardNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, err := r.Added("HEAD")
+	added, err := r.Added("HEAD", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,5 +58,40 @@ func TestChangesWithAwkwardNames(t *testing.T) {
 	}
 	if _, err := r.Commit("--help"); err == nil {
 		t.Error("an option must not pass as a revision")
+	}
+}
+
+// git quotes names with line breaks or tabs; their added lines must still be
+// found, or the checks that read them would never see them.
+func TestAddedReadsQuotedNames(t *testing.T) {
+	dir := t.TempDir()
+	git := func(a ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, a...)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	os.WriteFile(filepath.Join(dir, "a.go"), []byte("x\n"), 0o644)
+	git("add", "-A")
+	git("commit", "-q", "-m", "start")
+	name := "b\n\t\"c\".go"
+	os.WriteFile(filepath.Join(dir, name), []byte("one\n"), 0o644)
+	git("add", "--", name)
+	r, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := r.Added("HEAD", "")
+	if err != nil || !reflect.DeepEqual(added[name], []Line{{1, "one"}}) {
+		t.Errorf("%q %v", added, err)
+	}
+	if !r.Mentions("no-such-commit", "x", "*.go") {
+		t.Error("a failed search must not count as: not mentioned")
+	}
+	if r.Mentions("HEAD", "nowhere", "*.go") || !r.Mentions("HEAD", "x", "*.go") {
+		t.Error("Mentions is wrong")
 	}
 }

@@ -6,6 +6,7 @@ package notes
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -223,24 +224,41 @@ func (n *Note) String() string {
 // bad file cannot hide the others.
 func Load(root string) ([]*Note, []error) {
 	files, _ := filepath.Glob(filepath.Join(root, filepath.FromSlash(Dir), "*.md"))
-	sort.Strings(files)
-	var ns []*Note
+	texts := map[string]string{}
 	var errs []error
 	for _, f := range files {
-		id := strings.TrimSuffix(filepath.Base(f), ".md")
-		if id == "README" {
-			continue
-		}
 		b, err := os.ReadFile(f)
-		if err == nil {
-			var n *Note
-			if n, err = Parse(id, string(b)); err == nil {
-				ns = append(ns, n)
-			}
-		}
 		if err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		texts[path.Base(filepath.ToSlash(f))] = string(b)
+	}
+	ns, more := LoadTexts(texts)
+	return ns, append(errs, more...)
+}
+
+// LoadTexts parses notes from file names (such as "x.md") and their text,
+// for notes read from a commit rather than from disk.
+func LoadTexts(texts map[string]string) ([]*Note, []error) {
+	names := make([]string, 0, len(texts))
+	for name := range texts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var ns []*Note
+	var errs []error
+	for _, name := range names {
+		id := strings.TrimSuffix(name, ".md")
+		if id == "README" || id == name {
+			continue
+		}
+		n, err := Parse(id, texts[name])
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		ns = append(ns, n)
 	}
 	return ns, errs
 }

@@ -3,10 +3,14 @@
 This repo has a code map. `moor` reads it from the code and git history, so it is never out of date. Use it before you search by hand.
 
 - **Start of a task:** `moor context "<the request in plain words>"` gives the files, symbols and project notes that matter.
+- **Before you build a feature:** `moor plan "<what to build>"` lists the corner cases to settle, from the code you will touch and the bugs fixed there before.
 - **Read less:** `moor show <Symbol>` or `moor show <path>#<Symbol>` prints one definition and who uses it.
 - **Before you change a signature or delete something:** `moor impact <Symbol>` lists callers and the tests to run.
-- **Before you say you are done:** `moor check` finds broken project rules, callers you missed, copied code, and notes your change made untrue. Fix every `error`, and deal with each `warn` or say why not.
+- **Before you say you are done:** `moor check` finds checks and error handling that your change removed, limits and conditions it flipped, callers and values it missed, secrets, broken project rules, and notes it made untrue. Fix every `error`, and deal with each `warn` or say why not.
+- **To review a change:** `moor review` (or `moor review <branch>`, `moor review --pr <number>`) rates its risk and says where to look and what to ask.
 - **When other branches may be in play:** `moor peers` shows who else is changing the same code.
+
+If a finding is wrong, say why in a comment with `moor:ignore` on that line. It silences warnings only: errors, secrets and project rules stay. Do not use it to get past a real problem.
 
 Notes marked UNCHECKED or STALE may be wrong: trust the code, then fix the note.
 

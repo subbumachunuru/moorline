@@ -266,9 +266,14 @@ type Line struct {
 	Text string
 }
 
-// Added returns the lines each file gained since a commit.
-func (r *Repo) Added(from string) (map[string][]Line, error) {
-	out, err := r.Run("diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--no-prefix", from, "--")
+// Added returns the lines each file gained between two commits, or between
+// a commit and the working tree when to is "".
+func (r *Repo) Added(from, to string) (map[string][]Line, error) {
+	args := []string{"diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--no-prefix", from}
+	if to != "" {
+		args = append(args, to)
+	}
+	out, err := r.Run(append(args, "--")...)
 	if err != nil {
 		return nil, err
 	}
@@ -283,10 +288,14 @@ func (r *Repo) Added(from string) (map[string][]Line, error) {
 		case strings.HasPrefix(l, "diff --git "):
 			file, inHunk = "", 0
 		case inHunk == 0 && strings.HasPrefix(l, "+++ "):
-			file = strings.TrimSuffix(l[4:], "\t")
+			file = unquote(strings.TrimSuffix(l[4:], "\t"))
 		case strings.HasPrefix(l, "@@ "):
 			n, inHunk = hunkStart(l)
 		}
+	}
+	delete(res, "/dev/null")
+	if to != "" {
+		return res, nil
 	}
 	more, err := r.Untracked()
 	if err != nil {
@@ -301,8 +310,60 @@ func (r *Repo) Added(from string) (map[string][]Line, error) {
 			res[f] = append(res[f], Line{i + 1, strings.TrimSuffix(t, "\r")})
 		}
 	}
-	delete(res, "/dev/null")
 	return res, nil
+}
+
+// PullRequest fetches a pull or merge request by number and returns its
+// commit. The working tree is left alone.
+//
+// It also fetches origin's main branch as it is now, and returns it as base:
+// a local copy may be old, and then commits that reached the main branch
+// in the meantime would look like part of the pull request.
+func (r *Repo) PullRequest(n int) (head, base string, err error) {
+	if n <= 0 {
+		return "", "", fmt.Errorf("%d is not a pull request number", n)
+	}
+	local := fmt.Sprintf("refs/moorline/pr/%d", n)
+	for _, ref := range []string{"refs/pull/%d/head", "refs/merge-requests/%d/head"} { // GitHub, GitLab
+		if _, err = r.Run("fetch", "--quiet", "--no-tags", "origin", "+"+fmt.Sprintf(ref, n)+":"+local, "+HEAD:"+local+"-base"); err == nil {
+			if head, err = r.Commit(local); err != nil {
+				return "", "", err
+			}
+			base, _ = r.Commit(local + "-base")
+			return head, base, nil
+		}
+	}
+	return "", "", fmt.Errorf("cannot fetch pull request %d from origin: %w", n, err)
+}
+
+// Mentions reports whether a file that matches the globs contains a word, in
+// a commit or, when commit is "", in the working tree. When git fails it
+// says yes: it is used to raise a finding, and a failure is no finding.
+func (r *Repo) Mentions(commit, word string, globs ...string) bool {
+	args := []string{"-c", "core.quotePath=false", "grep", "-qwF", "-e", word}
+	if commit == "" {
+		args = append(args, "--untracked")
+	} else {
+		args = append(args, commit)
+	}
+	cmd := exec.Command("git", append(append(args, "--"), globs...)...)
+	cmd.Dir = r.Root
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	err := cmd.Run()
+	var exit *exec.ExitError
+	return !(errors.As(err, &exit) && exit.ExitCode() == 1) // 1 means: not found
+}
+
+// unquote reads a path that git wrote in quotes because it holds a tab, a
+// line break, a quote or a backslash. Without it, the added lines of such a
+// file would go unchecked.
+func unquote(p string) string {
+	if len(p) > 1 && p[0] == '"' {
+		if u, err := strconv.Unquote(p); err == nil {
+			return u
+		}
+	}
+	return p
 }
 
 // hunkStart reads the new file's start line and length from "@@ -a,b +c,d @@".

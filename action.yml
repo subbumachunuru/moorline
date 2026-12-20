@@ -1,0 +1,112 @@
+name: moorline review
+description: Rates each pull request and says where to look - removed checks, lost error handling, missed places, missing tests.
+branding:
+  icon: anchor
+  color: blue
+inputs:
+  base:
+    description: Commit to compare with. The default is the pull request's base.
+    default: ${{ github.event.pull_request.base.sha }}
+  max:
+    description: Most changes to list.
+    default: "12"
+  fail-on:
+    description: Fail the job from this risk up (medium, high or critical). Empty never fails.
+    default: ""
+  coverage:
+    description: Coverage report to read (lcov, Go, Cobertura or JaCoCo).
+    default: ""
+  comment:
+    description: Set to false to write only the job summary.
+    default: "true"
+  token:
+    description: Token for the comment. It needs pull-requests write.
+    default: ${{ github.token }}
+outputs:
+  risk:
+    description: low, medium, high or critical
+    value: ${{ steps.review.outputs.risk }}
+runs:
+  using: composite
+  steps:
+    # Use the job's own Go when it is new enough, so that the steps after
+    # this one keep the Go version the job chose.
+    - name: Find Go
+      id: go
+      shell: bash
+      run: |
+        v=$(go env GOVERSION 2>/dev/null || true)
+        v=${v#go}
+        major=${v%%.*}
+        rest=${v#*.}
+        minor=${rest%%.*}
+        if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ ]] && (( major > 1 || minor >= 22 )); then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.go.outputs.ok != 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version: stable
+        cache: false
+    - name: Build moor
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: go build -o "$RUNNER_TEMP/moor" ./cmd/moor
+    # Inputs reach the scripts as variables, never as text inside them, so
+    # that nothing in a pull request can become a command.
+    - name: Review
+      id: review
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        MAX: ${{ inputs.max }}
+        COVERAGE: ${{ inputs.coverage }}
+      run: |
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          git fetch --quiet --unshallow origin
+        fi
+        args=(--max "$MAX")
+        [ -n "$BASE" ] && args+=(--base "$BASE")
+        [ -n "$COVERAGE" ] && args+=(--coverage "$COVERAGE")
+        "$RUNNER_TEMP/moor" review "${args[@]}" --markdown > "$RUNNER_TEMP/review.md"
+        cat "$RUNNER_TEMP/review.md" >> "$GITHUB_STEP_SUMMARY"
+        # The second line is "<!-- risk: high -->", written by moor itself.
+        risk=$(sed -n '2s/^<!-- risk: \([a-z]*\) -->$/\1/p' "$RUNNER_TEMP/review.md")
+        echo "risk=$risk" >> "$GITHUB_OUTPUT"
+    - name: Comment
+      if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        # Pull requests from forks get a read-only token. Their review is in
+        # the job summary.
+        # Find the comment this token wrote before: GitHub's own token acts
+        # as github-actions[bot] and cannot ask who it is; a personal token can.
+        ME=$(gh api user --jq .login 2>/dev/null) || ME="github-actions[bot]"
+        export ME
+        ids=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+          --jq '.[] | select(.user.login == env.ME and (.body | startswith("<!-- moorline-review -->"))) | .id') || ids=""
+        old=${ids%%$'\n'*}
+        if [ -n "$old" ]; then
+          send=(--method PATCH "repos/$REPO/issues/comments/$old")
+        else
+          send=(--method POST "repos/$REPO/issues/$PR/comments")
+        fi
+        gh api "${send[@]}" -F "body=@$RUNNER_TEMP/review.md" > /dev/null ||
+          echo "::notice::moorline could not comment, so its review is in the job summary."
+    - name: Fail on risk
+      if: inputs.fail-on != ''
+      shell: bash
+      env:
+        RISK: ${{ steps.review.outputs.risk }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        rank() { case "$1" in low) echo 0;; medium) echo 1;; high) echo 2;; critical) echo 3;; *) echo "::error::unknown risk $1" >&2; exit 2;; esac; }
+        have=$(rank "$RISK") && limit=$(rank "$FAIL_ON")
+        if [ "$have" -ge "$limit" ]; then
+          echo "::error::moorline rates this change $RISK"
+          exit 1
+        fi

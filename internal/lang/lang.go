@@ -29,7 +29,12 @@ type Symbol struct {
 	SigHash  string
 	BodyHash string
 	Refs     []Ref
-	Shape    []uint32 // minhash of the code's structure, for near-copies
+	// Members are a type's fields, or the values it allows. Quoted ones come
+	// from a union of strings, such as 'open' | 'paid'.
+	Members []string
+	// Group ties together constants that stand for the values of one type.
+	Group string
+	Shape []uint32 // minhash of the code's structure, for near-copies
 }
 
 // Qual is the symbol's name within its file, such as "Cart.Total".
@@ -142,32 +147,31 @@ func IsTest(p string) bool {
 	return false
 }
 
+// source is a parsed file with the tokens it was read from.
+type source struct {
+	file     *File
+	text     string
+	toks     []token
+	comments []comment
+	spans    [][2]int // token range of each symbol, in step with file.Symbols
+	loose    []token  // tokens outside every symbol, imports left out
+}
+
 // Parse reads a file. It never fails: code it cannot follow yields fewer
 // symbols, and the words are still indexed.
 func Parse(p string, src []byte) *File {
-	f := &File{
-		Path: p, Lang: Detect(p), Test: IsTest(p),
-		Lines: strings.Count(string(src), "\n") + 1,
-		Names: map[string]int{}, Text: map[string]int{},
-	}
-	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	s := read(p, src)
+	f := s.file
 	if f.Lang == "text" || f.Lang == "" {
-		addWords(f.Text, text, 1)
-		f.Hash = hashTokens([]token{{text: text}})
+		addWords(f.Text, s.text, 1)
+		f.Hash = hashTokens([]token{{text: s.text}})
 		return f
 	}
-	var toks []token
-	var comments []comment
-	if f.Lang == "go" {
-		toks, comments = parseGo(f, text)
-	} else {
-		toks, comments = parseGeneric(f, text)
-	}
-	f.Hash = hashTokens(toks)
-	for _, c := range comments {
+	f.Hash = hashTokens(s.toks)
+	for _, c := range s.comments {
 		addWords(f.Text, c.text, 1)
 	}
-	for _, t := range toks {
+	for _, t := range s.toks {
 		if t.kind == tIdent || (t.kind == tString && len(t.text) < 400) {
 			addWords(f.Text, t.text, 1)
 		}
@@ -176,6 +180,23 @@ func Parse(p string, src []byte) *File {
 		addWords(f.Names, f.Symbols[i].Name, 1)
 	}
 	return f
+}
+
+func read(p string, src []byte) *source {
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	s := &source{text: text, file: &File{
+		Path: p, Lang: Detect(p), Test: IsTest(p),
+		Lines: strings.Count(string(src), "\n") + 1,
+		Names: map[string]int{}, Text: map[string]int{},
+	}}
+	switch s.file.Lang {
+	case "", "text":
+	case "go":
+		parseGo(s)
+	default:
+		parseGeneric(s)
+	}
+	return s
 }
 
 func addWords(m map[string]int, s string, n int) {

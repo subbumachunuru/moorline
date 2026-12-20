@@ -2,9 +2,11 @@ package work
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/subbumachunuru/moorline/internal/gitx"
 	"github.com/subbumachunuru/moorline/internal/lang"
 	"github.com/subbumachunuru/moorline/internal/notes"
 )
@@ -17,6 +19,7 @@ type Finding struct {
 	Line  int    `json:"line,omitempty"`
 	Text  string `json:"text"`
 	Note  string `json:"note,omitempty"`
+	Sym   string `json:"symbol,omitempty"`
 }
 
 func (f Finding) String() string {
@@ -37,15 +40,23 @@ func (f Finding) Key() string { return f.Kind + "|" + f.Path + "|" + f.Text }
 // Check reviews everything that changed since base. With a path, it looks at
 // that file alone and leaves out checks that need the whole change.
 func (p *Project) Check(base, onlyPath string) ([]Finding, error) {
-	keep := func(f string) bool { return onlyPath == "" || f == onlyPath }
-	d, err := Between(p.Repo, base, "", keep)
+	d, err := Between(p.Repo, base, p.Commit, nil)
 	if err != nil {
 		return nil, err
 	}
-	added, err := p.Repo.Added(base)
+	if onlyPath != "" {
+		d = d.only(onlyPath)
+	}
+	added, err := p.Repo.Added(base, p.Commit)
 	if err != nil {
 		return nil, err
 	}
+	return p.checkDelta(d, added, onlyPath != ""), nil
+}
+
+// checkDelta runs every check on one change. With one set, it leaves out
+// checks that only make sense for the whole change.
+func (p *Project) checkDelta(d *Delta, added map[string][]gitx.Line, one bool) []Finding {
 	changed := map[string]bool{}
 	for _, f := range d.Files {
 		changed[f] = true
@@ -61,12 +72,12 @@ func (p *Project) Check(base, onlyPath string) ([]Finding, error) {
 			for _, re := range n.Forbid {
 				for _, l := range added[f] {
 					if re.MatchString(l.Text) {
-						add(Finding{n.Severity, "rule", f, l.N, n.Title + " (rule " + n.ID + ")", n.ID})
+						add(Finding{Level: n.Severity, Kind: "rule", Path: f, Line: l.N, Text: n.Title + " (rule " + n.ID + ")", Note: n.ID})
 					}
 				}
 			}
 		}
-		if onlyPath == "" {
+		if !one {
 			out = append(out, missingPartner(n, d.Files)...)
 		}
 	}
@@ -75,8 +86,12 @@ func (p *Project) Check(base, onlyPath string) ([]Finding, error) {
 	for _, c := range d.Symbols {
 		byID[c.ID()] = c
 	}
-	out = append(out, p.brokenCallers(base, d, changed)...)
+	v := lang.NewVersions(d.Old, d.New, d.Moved)
+	out = append(out, p.brokenCallers(d, changed, v)...)
 	out = append(out, p.copies(d)...)
+	out = append(out, p.riskyEdits(d, v, added)...)
+	out = append(out, p.missedPlaces(d)...)
+	out = append(out, leftovers(d, added)...)
 
 	for _, n := range p.Notes {
 		for _, a := range n.Anchors {
@@ -91,19 +106,25 @@ func (p *Project) Check(base, onlyPath string) ([]Finding, error) {
 			if st == notes.Moved {
 				text = fmt.Sprintf("note %q describes code that moved to %s. Run: moor note verify %s", n.Title, at, n.ID)
 			}
-			add(Finding{"warn", "stale-note", path, 0, text, n.ID})
+			add(Finding{Level: "warn", Kind: "stale-note", Path: path, Text: text, Note: n.ID})
 		}
 	}
 
-	if onlyPath == "" {
+	if !one {
 		out = append(out, p.forgotten(d.Files, changed)...)
+		out = append(out, p.undocumentedEnv(d, added)...)
+		out = append(out, p.untested(d)...)
 		for _, e := range p.NoteErrs {
 			add(Finding{Level: "error", Kind: "bad-note", Text: e.Error()})
 		}
 	}
+	for i := range out {
+		out[i].Text = HideSecrets(out[i].Text)
+	}
+	out = p.dropIgnored(out)
 	rank := map[string]int{"error": 0, "warn": 1, "info": 2}
 	sort.SliceStable(out, func(i, j int) bool { return rank[out[i].Level] < rank[out[j].Level] })
-	return out, nil
+	return out
 }
 
 func missingPartner(n *notes.Note, files []string) []Finding {
@@ -127,8 +148,8 @@ func missingPartner(n *notes.Note, files []string) []Finding {
 			met = met || notes.Glob(want, f)
 		}
 		if !met {
-			out = append(out, Finding{n.Severity, "require", trigger, 0,
-				fmt.Sprintf("changed, but %s was not: %s (rule %s)", want, n.Title, n.ID), n.ID})
+			out = append(out, Finding{Level: n.Severity, Kind: "require", Path: trigger,
+				Text: fmt.Sprintf("changed, but %s was not: %s (rule %s)", want, n.Title, n.ID), Note: n.ID})
 		}
 	}
 	return out
@@ -136,7 +157,7 @@ func missingPartner(n *notes.Note, files []string) []Finding {
 
 // brokenCallers finds code outside the change that uses something whose
 // signature changed or that was removed.
-func (p *Project) brokenCallers(base string, d *Delta, changed map[string]bool) []Finding {
+func (p *Project) brokenCallers(d *Delta, changed map[string]bool, v *lang.Versions) []Finding {
 	var out []Finding
 	for _, c := range d.Symbols {
 		if lang.IsTest(c.Path) {
@@ -145,7 +166,7 @@ func (p *Project) brokenCallers(base string, d *Delta, changed map[string]bool) 
 		switch c.Kind {
 		case Signature:
 			i, ok := p.Ix.ByPath[c.Path]
-			if !ok {
+			if !ok || v.Compatible(c.Path, c.Sym) {
 				continue
 			}
 			var ids []int
@@ -162,12 +183,12 @@ func (p *Project) brokenCallers(base string, d *Delta, changed map[string]bool) 
 				}
 			}
 			if len(left) > 0 {
-				out = append(out, Finding{"warn", "callers", c.Path, p.Ix.Syms[ids[0]].Line,
-					fmt.Sprintf("the signature of %s changed. Not updated: %s", c.Sym, some(left, 5)), ""})
+				out = append(out, Finding{Level: "warn", Kind: "callers", Path: c.Path, Line: p.Ix.Syms[ids[0]].Line, Sym: c.Sym,
+					Text: fmt.Sprintf("the signature of %s changed. Not updated: %s", c.Sym, some(left, 5))})
 			}
 		case Removed:
 			name := c.Sym[strings.LastIndexByte(c.Sym, '.')+1:]
-			if len(name) < 4 || len(p.Ix.Named(name)) > 0 {
+			if len(name) < 4 || strings.HasPrefix(name, "__") || wasImport(d.Was[c.Path], c.Sym) || len(p.Ix.Named(name)) > 0 {
 				continue // another definition may serve the remaining uses
 			}
 			var left []string
@@ -185,8 +206,8 @@ func (p *Project) brokenCallers(base string, d *Delta, changed map[string]bool) 
 				}
 			}
 			if len(left) > 0 {
-				out = append(out, Finding{"warn", "callers", c.Path, 0,
-					fmt.Sprintf("%s was removed, but its name is still used by: %s", c.Sym, some(left, 5)), ""})
+				out = append(out, Finding{Level: "warn", Kind: "callers", Path: c.Path, Sym: c.Sym,
+					Text: fmt.Sprintf("%s was removed, but its name is still used by: %s", c.Sym, some(left, 5))})
 			}
 		}
 	}
@@ -206,7 +227,28 @@ func usesName(refs []lang.Ref, name string, c Change) bool {
 	return false
 }
 
+// wasImport is true for "const x = require('x')". Once that is gone, x is
+// what the language or another import calls x.
+func wasImport(f *lang.File, sym string) bool {
+	if f == nil {
+		return false
+	}
+	for i := range f.Symbols {
+		if s := &f.Symbols[i]; s.Qual() == sym && s.Kind == "var" && strings.Contains(s.Sig, "require(") {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Project) langOf(path string) string { return lang.Detect(path) }
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
 
 func some(l []string, n int) string {
 	if len(l) > n {
@@ -214,6 +256,10 @@ func some(l []string, n int) string {
 	}
 	return strings.Join(l, ", ")
 }
+
+// exampleRE matches code that repeats itself on purpose, so that each
+// example stands on its own.
+var exampleRE = regexp.MustCompile(`(?i)(^|/)(examples?|samples?|demos?|fixtures?|templates?)/`)
 
 // copies flags new functions that closely repeat existing ones.
 func (p *Project) copies(d *Delta) []Finding {
@@ -226,7 +272,7 @@ func (p *Project) copies(d *Delta) []Finding {
 	var out []Finding
 	for _, c := range d.Symbols {
 		i, ok := p.Ix.ByPath[c.Path]
-		if c.Kind != Added || !ok || p.Ix.Files[i].Test {
+		if c.Kind != Added || !ok || p.Ix.Files[i].Test || exampleRE.MatchString(c.Path) {
 			continue
 		}
 		for _, id := range p.Ix.SymbolsOf(i) {
@@ -245,8 +291,8 @@ func (p *Project) copies(d *Delta) []Finding {
 				}
 			}
 			if best >= 0.6 {
-				out = append(out, Finding{"warn", "copy", c.Path, s.Line,
-					fmt.Sprintf("new %s is about %d%% the same as %s. Extend that one, or share the common part.", c.Sym, int(best*100), p.Ix.ID(at)), ""})
+				out = append(out, Finding{Level: "warn", Kind: "copy", Path: c.Path, Line: s.Line, Sym: c.Sym,
+					Text: fmt.Sprintf("new %s is about %d%% the same as %s. Extend that one, or share the common part.", c.Sym, int(best*100), p.Ix.ID(at))})
 			}
 		}
 	}
@@ -264,8 +310,8 @@ func (p *Project) forgotten(files []string, changed map[string]bool) []Finding {
 				continue
 			}
 			told[pt.Path] = true
-			out = append(out, Finding{"info", "partner", f, 0,
-				fmt.Sprintf("usually changes with %s (%d of %d commits), which is untouched", pt.Path, pt.Shared, pt.Total), ""})
+			out = append(out, Finding{Level: "info", Kind: "partner", Path: f,
+				Text: fmt.Sprintf("usually changes with %s (%d of %d commits), which is untouched", pt.Path, pt.Shared, pt.Total)})
 		}
 	}
 	return out

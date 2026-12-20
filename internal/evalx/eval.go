@@ -141,7 +141,7 @@ func Run(r *gitx.Repo, max, skip int) (*Result, error) {
 	for i, m := range methods {
 		res.Scores[i].Name = m.name
 	}
-	parsed := &parseCache{files: map[string]*lang.File{}}
+	parsed := index.NewParseCache()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var firstErr error
@@ -219,8 +219,8 @@ func (res *Result) add(c gitx.LogEntry, ranks [][]int, truth, nFiles int) {
 }
 
 // one returns, per method, the 1-based ranks of the right files.
-func one(r *gitx.Repo, c gitx.LogEntry, parsed *parseCache) ([][]int, int, int, error) {
-	ix, err := at(r, c.Parent, parsed)
+func one(r *gitx.Repo, c gitx.LogEntry, parsed *index.ParseCache) ([][]int, int, int, error) {
+	ix, err := index.At(r, c.Parent, parsed)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -246,56 +246,4 @@ func one(r *gitx.Repo, c gitx.LogEntry, parsed *parseCache) ([][]int, int, int, 
 		out = append(out, ranks)
 	}
 	return out, len(want), len(ix.Files), nil
-}
-
-type parseCache struct {
-	mu    sync.Mutex
-	files map[string]*lang.File
-}
-
-// at builds the index of a past commit straight from git objects.
-func at(r *gitx.Repo, commit string, pc *parseCache) (*index.Index, error) {
-	tree, err := r.Tree(commit)
-	if err != nil {
-		return nil, err
-	}
-	var files []*lang.File
-	var need []gitx.Entry
-	var ids []string
-	pc.mu.Lock()
-	for _, e := range tree {
-		if lang.Detect(e.Path) == "" {
-			continue
-		}
-		if f, ok := pc.files[e.Blob+e.Path]; ok {
-			if f != nil {
-				files = append(files, f)
-			}
-			continue
-		}
-		need, ids = append(need, e), append(ids, e.Blob)
-	}
-	pc.mu.Unlock()
-	blobs, err := r.Blobs(ids)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range need {
-		var f *lang.File
-		if b, ok := blobs[e.Blob]; ok && len(b) <= 512<<10 {
-			f = lang.Parse(e.Path, b)
-			files = append(files, f)
-		}
-		pc.mu.Lock()
-		pc.files[e.Blob+e.Path] = f
-		pc.mu.Unlock()
-	}
-	log, err := r.Log(commit, index.HistoryDepth)
-	if err != nil {
-		return nil, err
-	}
-	return index.Build(files, index.NewHistory(log), index.ModuleMap(files, func(p string) ([]byte, error) {
-		m, err := r.Blobs([]string{commit + ":" + p})
-		return m[commit+":"+p], err
-	})), nil
 }

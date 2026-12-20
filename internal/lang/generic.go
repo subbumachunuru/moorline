@@ -65,7 +65,8 @@ const maxDepth = 12
 // that a file full of unfinished headers still parses in linear time.
 const maxHeader = 2000
 
-func parseGeneric(f *File, src string) ([]token, []comment) {
+func parseGeneric(s *source) {
+	f, src := s.file, s.text
 	toks, comments := lex(src, syntaxes[f.Lang])
 	lang := f.Lang
 	if lang == "ts" {
@@ -93,7 +94,7 @@ func parseGeneric(f *File, src string) ([]token, []comment) {
 	for i := range f.Symbols {
 		typeRefs(f.Symbols[i].Refs, whole)
 	}
-	return toks, comments
+	s.toks, s.comments, s.spans, s.loose = toks, comments, w.spans, loose
 }
 
 func matchBrackets(toks []token) []int {
@@ -218,6 +219,9 @@ func (w *walker) add(kind, name, owner string, from, sigEnd, to int, wholeSig bo
 	if kind == "var" {
 		s.Sig = oneLine(w.src[w.toks[from].off:w.toks[to-1].end], 100)
 	}
+	if kind == "type" || kind == "class" {
+		s.Members = w.members(own, sigEnd-from)
+	}
 	if wholeSig {
 		s.SigHash = s.BodyHash
 	}
@@ -226,6 +230,85 @@ func (w *walker) add(kind, name, owner string, from, sigEnd, to int, wholeSig bo
 	for i := from; i < to; i++ {
 		w.claimed[i] = true
 	}
+}
+
+// members lists a type's fields or allowed values. own is the type's tokens
+// without its methods, and head is how many of them come before the body.
+func (w *walker) members(own []token, head int) []string {
+	var out []string
+	add := func(t token) {
+		if (t.kind == tIdent && !w.kw[t.text] && !modifiers[t.text]) || t.kind == tString {
+			out = append(out, t.text)
+		}
+	}
+	at := func(i int) token {
+		if i >= 0 && i < len(own) {
+			return own[i]
+		}
+		return token{kind: tPunct}
+	}
+	// A union of strings: type Status = 'open' | 'paid'.
+	union := len(own) > head
+	for _, t := range own[min(head, len(own)):] {
+		if t.kind != tString && t.text != "|" && t.text != "=" && t.text != ";" {
+			union = false
+		}
+	}
+	isEnum := false
+	for _, t := range own[:min(head+2, len(own))] {
+		isEnum = isEnum || t.text == "enum" || t.text == "Enum" || t.text == "StrEnum" || t.text == "IntEnum"
+	}
+	depth := 0
+	for i := min(head, len(own)); i < len(own); i++ {
+		t := own[i]
+		switch t.text {
+		case "{", "(", "[":
+			if t.kind == tPunct {
+				depth++
+			}
+			continue
+		case "}", ")", "]":
+			if t.kind == tPunct {
+				depth--
+			}
+			continue
+		}
+		if union {
+			if t.kind == tString {
+				add(t)
+			}
+			continue
+		}
+		next, prev := at(i+1), at(i-1)
+		colon := next.text == ":" && next.kind == tPunct
+		switch {
+		case w.lang == "python":
+			if t.first && (colon || (next.text == "=" && next.kind == tPunct)) && depth == 0 {
+				add(t)
+			}
+		case depth != 1:
+		case isEnum:
+			if prev.text == "{" || prev.text == "," || prev.text == "]" {
+				add(t)
+			}
+		case w.lang == "java" || w.lang == "csharp":
+			if (next.text == ";" || next.text == "=" || next.text == "{") && prev.text != "." && i > head+1 {
+				add(t)
+			}
+		default:
+			if colon || (next.text == "?" && at(i+2).text == ":") {
+				add(t)
+			}
+		}
+	}
+	if w.lang == "kotlin" || w.lang == "java" { // class Order(val id: String), record Order(String id)
+		for i := 0; i < min(head, len(own)); i++ {
+			if (at(i).text == "val" || at(i).text == "var") && at(i+2).text == ":" {
+				add(at(i + 1))
+			}
+		}
+	}
+	return out
 }
 
 // types reads declared types from tokens: "name: Type", "Type name", and

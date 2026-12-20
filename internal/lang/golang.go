@@ -24,12 +24,14 @@ func keywordSet(s string) map[string]bool {
 	return m
 }
 
-func parseGo(f *File, src string) ([]token, []comment) {
+func parseGo(s *source) {
+	f, src := s.file, s.text
 	toks, comments := scanGo(src)
+	s.toks, s.comments = toks, comments
 	fset := gotoken.NewFileSet()
 	tree, _ := parser.ParseFile(fset, f.Path, src, parser.ParseComments|parser.SkipObjectResolution)
 	if tree == nil {
-		return toks, comments
+		return
 	}
 	if tree.Name != nil {
 		f.Package = tree.Name.Name
@@ -45,20 +47,25 @@ func parseGo(f *File, src string) ([]token, []comment) {
 		}
 		f.Imports = append(f.Imports, Import{Path: p, Alias: alias})
 	}
-	off := func(p gotoken.Pos) int { return fset.Position(p).Offset }
+	off := func(p gotoken.Pos) int { return min(fset.Position(p).Offset, len(src)) }
+	// Half-typed code can have an end before its start.
+	part := func(a, b gotoken.Pos) (from, to int) { return off(a), max(off(a), off(b)) }
 	line := func(p gotoken.Pos) int { return fset.Position(p).Line }
-	between := func(a, b int) []token {
-		lo := sort.Search(len(toks), func(i int) bool { return toks[i].off >= a })
-		hi := sort.Search(len(toks), func(i int) bool { return toks[i].off >= b })
-		if hi < lo {
-			hi = lo
-		}
-		return toks[lo:hi]
+	span := func(a, b int) (lo, hi int) {
+		lo = sort.Search(len(toks), func(i int) bool { return toks[i].off >= a })
+		hi = sort.Search(len(toks), func(i int) bool { return toks[i].off >= b })
+		return lo, max(lo, hi)
 	}
+	var spans [][2]int
+	defer func() { s.spans = spans }()
 	add := func(s Symbol, from, sigEnd, to int, wholeSig bool, types map[string]string) {
-		body := between(from, to)
+		to = max(from, to)
+		sigEnd = min(max(from, sigEnd), to)
+		lo, hi := span(from, to)
+		body := toks[lo:hi]
+		_, sigHi := span(from, sigEnd)
 		s.BodyHash = hashTokens(body)
-		s.SigHash = hashTokens(between(from, sigEnd))
+		s.SigHash = hashTokens(toks[lo:sigHi])
 		if wholeSig {
 			s.SigHash = s.BodyHash
 		}
@@ -66,6 +73,7 @@ func parseGo(f *File, src string) ([]token, []comment) {
 		s.Refs = typeRefs(collectRefs(body, s.Name, goKeywords), types)
 		s.Shape = shape(body, s.Name)
 		f.Symbols = append(f.Symbols, s)
+		spans = append(spans, [2]int{lo, hi})
 	}
 	for _, d := range tree.Decls {
 		switch d := d.(type) {
@@ -77,6 +85,7 @@ func parseGo(f *File, src string) ([]token, []comment) {
 			sigEnd := off(d.Type.End())
 			add(s, off(d.Pos()), sigEnd, off(d.End()), false, goTypes(d))
 		case *ast.GenDecl:
+			group := ""
 			for _, spec := range d.Specs {
 				doc := d.Doc.Text()
 				switch spec := spec.(type) {
@@ -84,32 +93,64 @@ func parseGo(f *File, src string) ([]token, []comment) {
 					if spec.Doc != nil {
 						doc = spec.Doc.Text()
 					}
-					from, to := off(spec.Pos()), off(spec.End())
+					from, to := part(spec.Pos(), spec.End())
 					sigEnd := to
 					if i := strings.IndexByte(src[from:to], '{'); i >= 0 {
 						sigEnd = from + i
 					}
-					add(Symbol{Name: spec.Name.Name, Kind: "type", Line: line(spec.Pos()), End: line(spec.End()), Doc: oneLine(doc, 240)}, from, sigEnd, to, true, nil)
+					add(Symbol{Name: spec.Name.Name, Kind: "type", Line: line(spec.Pos()), End: line(spec.End()), Doc: oneLine(doc, 240), Members: goMembers(spec.Type)}, from, sigEnd, to, true, nil)
 				case *ast.ValueSpec:
 					if spec.Doc != nil {
 						doc = spec.Doc.Text()
+					}
+					// In a const block, values of one type, or one iota list, belong together.
+					if d.Tok == gotoken.CONST {
+						if t := typeName(spec.Type); t != "" {
+							group = t
+						} else if len(spec.Values) > 0 {
+							group = ""
+							from, to := part(spec.Pos(), spec.End())
+							if d.Lparen.IsValid() && strings.Contains(src[from:to], "iota") {
+								group = spec.Names[0].Name
+							}
+						}
 					}
 					for _, n := range spec.Names {
 						if n.Name == "_" {
 							continue
 						}
-						from, to := off(spec.Pos()), off(spec.End())
+						from, to := part(spec.Pos(), spec.End())
 						sigEnd := to
 						if i := strings.IndexByte(src[from:to], '{'); i >= 0 {
 							sigEnd = from + i
 						}
-						add(Symbol{Name: n.Name, Kind: "var", Line: line(spec.Pos()), End: line(spec.End()), Doc: oneLine(doc, 240)}, from, sigEnd, to, false, nil)
+						add(Symbol{Name: n.Name, Kind: "var", Group: group, Line: line(spec.Pos()), End: line(spec.End()), Doc: oneLine(doc, 240)}, from, sigEnd, to, false, nil)
 					}
 				}
 			}
 		}
 	}
-	return toks, comments
+}
+
+// goMembers lists a struct's fields or an interface's methods.
+func goMembers(e ast.Expr) []string {
+	var l *ast.FieldList
+	switch e := e.(type) {
+	case *ast.StructType:
+		l = e.Fields
+	case *ast.InterfaceType:
+		l = e.Methods
+	}
+	if l == nil {
+		return nil
+	}
+	var out []string
+	for _, f := range l.List {
+		for _, n := range f.Names {
+			out = append(out, n.Name)
+		}
+	}
+	return out
 }
 
 // goTypes maps a function's receiver, parameters and obvious locals to the

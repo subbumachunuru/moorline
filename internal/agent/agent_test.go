@@ -131,6 +131,9 @@ func TestMCP(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"moor_remember","arguments":{"type":"gotcha","title":"Refund twice","body":"b","anchors":["src/refund.ts#refundPayment"]}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"moor_remember","arguments":{"type":"gotcha","title":"Nowhere","body":"b","anchors":["src/refund.ts#nope"]}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"moor_show","arguments":{"target":"refundPayment"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"moor_plan","arguments":{"request":"refund a payment"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"moor_review","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"moor_review","arguments":{"target":"no-such-branch"}}}`,
 		`{"jsonrpc":"2.0","id":"x","method":"nope"}`,
 		`not json`,
 	}, "\n")
@@ -139,7 +142,7 @@ func TestMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	want := []string{`"protocolVersion":"2025-03-26"`, "moor_impact", "src/refund.ts", "Saved .moor/notes/refund-twice.md", `"isError":true`, "Refund twice", "-32601", "-32700"}
+	want := []string{`"protocolVersion":"2025-03-26"`, "moor_impact", "src/refund.ts", "Saved .moor/notes/refund-twice.md", `"isError":true`, "Refund twice", "is the money moved once?", "Risk: low", "unknown revision", "-32601", "-32700"}
 	if len(lines) != len(want) {
 		t.Fatalf("%d replies, want %d:\n%s", len(lines), len(want), out.String())
 	}
@@ -197,9 +200,29 @@ func TestInstallKeepsWhatIsThereAndUninstallRestoresIt(t *testing.T) {
 			t.Errorf("%s after uninstall:\n%s", p, got)
 		}
 	}
-	for _, p := range []string{"AGENTS.md", "GEMINI.md", ".mcp.json", ".cursor/mcp.json"} {
+	for _, p := range []string{"AGENTS.md", "GEMINI.md", ".mcp.json", ".cursor/mcp.json", commandFile} {
 		if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
 			t.Errorf("%s was left behind", p)
+		}
+	}
+}
+
+func TestReviewCommand(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Install(dir, []string{"claude"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if s := read(t, dir, commandFile); !strings.HasPrefix(s, "---\ndescription:") || !strings.Contains(s, "$ARGUMENTS") {
+		t.Error("not a command Claude Code can read:", s)
+	}
+	mine := "my own way to review\n"
+	write(t, dir, map[string]string{commandFile: mine})
+	for _, remove := range []bool{false, true} {
+		if _, err := Install(dir, []string{"claude"}, remove); err != nil {
+			t.Fatal(err)
+		}
+		if read(t, dir, commandFile) != mine {
+			t.Error("changed a command that somebody made their own")
 		}
 	}
 }

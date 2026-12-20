@@ -1,6 +1,6 @@
 # moorline
 
-moorline gives AI coding agents a map of your code, and notes that know when they have gone out of date.
+moorline gives AI coding agents a map of your code, notes that know when they have gone out of date, and a second pair of eyes for corner cases: before the code is written, while it changes, and at review.
 
 Agents waste most of their reading on finding the right place, and they break rules that are written down nowhere. The usual fix is a big `CLAUDE.md` or a hand-kept knowledge base. Both rot: the code changes, the notes do not, and the agent trusts them anyway.
 
@@ -10,6 +10,21 @@ moorline splits the problem in two:
 - **What the code cannot say, you write as a note, moored to the code it is about.** Each note carries a fingerprint of that code. When the code changes, the note is marked, and the agent is told not to rely on it until someone confirms it.
 
 It is one binary of about 3.5 MB with no dependencies, no server, no database and no API key. Your code never leaves your machine.
+
+```console
+$ moor review --pr 42
+Risk: critical. `src/order.ts#canRefund`: an access check changed.
+Worth 3 independent reviews, and a person who knows this code.
+
+1. src/order.ts#canRefund  L10  (body changed)
+   deals with money; no test seems to reach it
+   ! an access check was removed: if user.role !== 'admin'. Who can get here now?
+
+2. src/order.ts#average  L3  (body changed)
+   ! an early exit was removed: if o.items.length === 0. What happens now in that case?
+   ? L4 Divides by `o.items.length`. What if it is zero?
+   tests: src/order.test.ts
+```
 
 ```console
 $ moor check
@@ -69,7 +84,7 @@ flowchart LR
     Log["git history"] --> Map
     Map["Code map<br/>(cached in .git)"] --> C["context, impact, show"]
     Notes["Notes in .moor/<br/>with fingerprints"] --> C
-    Map --> K["check, peers"]
+    Map --> K["plan, check, review, peers"]
     Notes --> K
     C --> Agent["AI agent<br/>(hooks, MCP or CLI)"]
     K --> Agent
@@ -96,17 +111,69 @@ binding/form_mapping.go  (matches form, slices, multipart; past commits use thes
 
 `moor impact <Symbol>` lists callers, the tests to run, and files that usually change too. Links that were guessed from a method name are marked as likely, and when no caller is certain it says so and lists the places to check.
 
+### Find the corner cases first
+
+`moor plan "<feature>"` answers "what could go wrong?" before any code is written. It lists the code the feature will touch and the cases that code already stops for, every status or enum value that needs a decision, bugs that were fixed there before, other branches working on the same files, the tests to extend, and the corner cases that this kind of feature usually forgets.
+
 ### Finish the change
 
-`moor check` compares your work with the main branch and reports:
+`moor check` compares the old and new version of every function you changed, and reports:
 
-- lines that break a project rule, and files a rule says must change together,
-- callers of a changed or removed function that were not updated,
-- new functions that closely repeat an existing one, even when renamed,
-- notes that your change may have made untrue,
-- files that nearly always change with the ones you touched.
+| It looks for | Such as |
+| --- | --- |
+| checks that went away | an empty-list guard, half of a condition, a permission check |
+| limits and conditions that flipped | `>=` that became `>`, `&&` that became `\|\|`, a lost `not` |
+| errors that get lost | a removed or emptied `catch`, an unchecked `err`, a dropped `await`, a missing `close()` |
+| places that were missed | callers of a changed function, uses of a removed field, code that handles every status but the new one |
+| tests that got weaker | tests that were skipped, removed, or check less |
+| things that should not ship | keys and passwords (never printed), merge conflicts, debugger stops, settings nobody documented |
+| project rules and notes | lines that break a rule, files that must change together, notes that may be untrue now |
+| new code that repeats old code | even when it was renamed |
 
-It exits with 1 when an `error` rule is broken, so it also works in CI.
+A check that moved to a helper, was turned around, or was replaced by another one does not count as removed. If a finding is wrong, put `moor:ignore` and the reason in a comment on that line. It never silences an error, a secret or a project rule, and the report says how many findings it silenced. A review checks a change against the project's rules as they were before it; a change that edits `.moor/` is rated high and says so.
+
+It exits with 1 when there is an `error`, so it also works in CI. Add `--strict` to fail on warnings too.
+
+### Review a change
+
+`moor review` rates a whole change from low to critical, puts the riskiest code on top, and asks a question about each line that usually hides a corner case: a division, a first item, a request without a time limit, two writes without a transaction.
+
+```sh
+moor review                 # this branch, with uncommitted work
+moor review some-branch     # another branch or commit
+moor review --pr 42         # a pull request, without checking it out
+moor review --coverage coverage/lcov.info
+```
+
+With a coverage report (lcov, Go, Cobertura or JaCoCo) it also names the new lines that no test runs. When it reviews uncommitted work, it finds a fresh report in its usual place by itself; a report that is committed to the repository is never used that way. `--pr` compares with origin's main branch as it is now; for a pull request stacked on another branch, name that branch with `--base`.
+
+**Several models are better than one.** `moor install claude` adds the command `/moor-review`. It rates the change, suggests models that fit the risk, lets you pick, starts one independent reviewer per model, and then checks each finding against the code before it reports anything.
+
+### On every pull request
+
+```yaml
+# .github/workflows/review.yml
+name: review
+on: pull_request
+concurrency:
+  group: moorline-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  moorline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: subbumachunuru/moorline@v0.2.0
+        # with:
+        #   fail-on: critical
+```
+
+It keeps one comment per pull request up to date. Pull requests from forks get a read-only token from GitHub, so their review goes to the job summary instead. Use `pull_request` and not `pull_request_target`, which would give code from strangers your secrets.
 
 ### Work in parallel
 
@@ -156,9 +223,21 @@ Rules can use `scope` (which paths), `forbid` (a regular expression for added li
 
 ### With Claude Code, it happens by itself
 
-Hooks add context to each request, speak up after an edit only when there is something new to say, and hold the agent back at the end once if an `error` rule is broken. Nothing is repeated within a session, edits are never blocked, and the hooks do nothing for a teammate who has not installed moorline.
+Hooks add context to each request, speak up after an edit only when there is something new to say (such as a check that just went away), and hold the agent back at the end once if there is an `error`. Nothing is repeated within a session, edits are never blocked, and the hooks do nothing for a teammate who has not installed moorline.
 
-## Does it work?
+## Does it find corner cases?
+
+Three measures, all of which you can run on your own repo. The first eight projects were not used to tune the checks (axios, click, echo, fd, gson, moshi, serilog, trpc). The other ten were (cobra, express, flask, gin, hono, jsoup, okhttp, requests, ripgrep, zod).
+
+| | Fresh projects | Tuned on |
+| --- | --- | --- |
+| Planted mistakes that `moor check` sees (`moor eval --mistakes`) | 95% of 2,335 | 96% of 2,688 |
+| Accepted commits that get no warning (`moor eval --checks`) | 88% of 800 | 89% of 1,000 |
+| **Real past bug fixes, undone, that it flags** | **16% of 700** | **13% of 804** |
+
+Read the last row twice. Planted mistakes are the kinds the checks look for. Most real bugs are wrong ideas, not missing checks, and no rule can see those. So `moor check` is a cheap net for a certain kind of slip, and `moor review` tells reviewers where to look. Neither replaces a review, which is why `/moor-review` puts independent models on top and then checks what they say.
+
+## Does it find the right files?
 
 Every repo carries its own answer key: past commits. `moor eval` takes each commit message as the question and the code that commit changed as the answer. The map is rebuilt from the commit before, so it cannot look ahead. Run it on your own repo and see.
 
@@ -189,6 +268,7 @@ Speed, on okhttp (800 files, 146,000 lines) on a MacBook Air: 0.7 s for the firs
 
 - **Languages.** Go, JavaScript, TypeScript, Python, Java, Kotlin, C# and Rust are read symbol by symbol. Other text files are searched by their words only.
 - **Callers are read from source, not from a compiler.** Reflection, dependency injection, config and heavily dynamic code are invisible. moorline prefers to miss a link rather than invent one, so treat an empty list as "none found", not "none exist".
+- **A finding is a lead, not a verdict.** moorline cannot know what a change was meant to do. An empty report does not mean that the change is right.
 - **One repo at a time.** It does not link services across repos.
 - **Windows** builds are produced but have not been tested.
 - **Notes are instructions to an agent.** Review changes to `.moor/notes/` as carefully as changes to `CLAUDE.md`.
@@ -206,12 +286,12 @@ go run ./cmd/moor help
 
 | Folder | What is in it |
 | --- | --- |
-| `internal/lang` | turns source into symbols, uses and fingerprints |
+| `internal/lang` | turns source into symbols, uses and fingerprints, and compares two versions of a function |
 | `internal/index` | links them into a graph, reads history, ranks files |
 | `internal/notes` | note files and their state |
-| `internal/work` | context, impact, check and peers |
+| `internal/work` | context, impact, plan, check, review and peers |
 | `internal/agent` | hooks, MCP server and installer |
-| `internal/evalx` | the benchmark |
+| `internal/evalx` | the benchmarks |
 | `internal/view` | the interactive map (`moor view`) |
 
 To release, push a tag such as `v0.1.0`. A workflow tests, builds for macOS, Linux and Windows, and publishes the archives with checksums.

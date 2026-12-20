@@ -4,6 +4,7 @@ import (
 	"encoding/gob"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 
 	"github.com/subbumachunuru/moorline/internal/gitx"
@@ -18,7 +19,16 @@ type History struct {
 	Commits map[string]int            // file -> commits that touched it
 	Pairs   map[string]map[string]int // file -> other file -> shared commits
 	Words   map[string]map[string]float64
+	Fixes   map[string][]string // file -> subjects of recent bug fixes, newest first
 }
+
+var fixRE = regexp.MustCompile(`(?i)\b(fix(es|ed)?|bug|crash(es|ed)?|regression|broken|leak(s|ed)?|race|panic|deadlock|security|vulnerab\w*|CVE-\d+)\b`)
+
+// typoRE matches fixes that say nothing about behaviour.
+var typoRE = regexp.MustCompile(`(?i)\b(typos?|lint|docs?|comment|spelling|format(ting)?|readme|changelog|ci|build|flaky|mypy|typing|type hints?|annotations?|warnings?)\b`)
+
+// IsFix reports whether a commit message speaks of a bug that was fixed.
+func IsFix(subject string) bool { return fixRE.MatchString(subject) && !typoRE.MatchString(subject) }
 
 const (
 	// HistoryDepth is how many commits are read.
@@ -28,14 +38,18 @@ const (
 
 // NewHistory digests a log.
 func NewHistory(log []gitx.LogEntry) *History {
-	h := &History{Commits: map[string]int{}, Pairs: map[string]map[string]int{}, Words: map[string]map[string]float64{}}
+	h := &History{Commits: map[string]int{}, Pairs: map[string]map[string]int{}, Words: map[string]map[string]float64{}, Fixes: map[string][]string{}}
 	for _, c := range log {
 		if len(c.Files) == 0 || len(c.Files) > bigCommit {
 			continue
 		}
 		words := lang.Words(c.Subject)
+		isFix := IsFix(c.Subject)
 		for _, f := range c.Files {
 			h.Commits[f]++
+			if isFix && len(h.Fixes[f]) < 8 {
+				h.Fixes[f] = append(h.Fixes[f], c.Subject)
+			}
 			if h.Words[f] == nil {
 				h.Words[f], h.Pairs[f] = map[string]float64{}, map[string]int{}
 			}

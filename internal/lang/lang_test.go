@@ -280,7 +280,7 @@ func TestNastyInputIsNotSlow(t *testing.T) {
 		for _, p := range []string{"a.go", "a.ts", "a.py", "A.java", "a.kt", "a.cs", "a.rs"} {
 			start := time.Now()
 			Parse(p, src)
-			if d := time.Since(start); d > 5*time.Second {
+			if d := time.Since(start); d > slow*5*time.Second {
 				t.Errorf("%s: %q repeated took %v", p, s, d)
 			}
 		}

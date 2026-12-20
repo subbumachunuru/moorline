@@ -1,0 +1,17 @@
+name: review
+on: pull_request
+# A newer push replaces a review that is still running.
+concurrency:
+  group: moorline-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  moorline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./

@@ -297,7 +297,7 @@ func (p *Project) Show(target string) (string, error) {
 	}
 	for _, id := range syms {
 		s := p.Ix.Syms[id]
-		src, err := p.Repo.Read(p.Ix.Path(id))
+		src, err := p.Read(p.Ix.Path(id))
 		if err != nil {
 			return "", err
 		}

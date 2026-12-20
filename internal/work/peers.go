@@ -23,35 +23,62 @@ const maxBranches = 40
 // symbol by symbol. Nobody has to announce what they are doing: the diffs
 // already say it.
 func (p *Project) Peers() ([]Peer, error) {
-	r := p.Repo
-	base := r.DefaultBranch()
-	if base == "" {
-		return nil, fmt.Errorf("no main or master branch to compare with")
-	}
-	baseCommit, err := r.Commit(base)
+	start, err := Base(p.Repo, "")
 	if err != nil {
 		return nil, err
 	}
-	start, err := Base(r, "")
-	if err != nil {
-		return nil, err
-	}
-	mine, err := Between(r, start, "", nil)
+	mine, err := Between(p.Repo, start, "", nil)
 	if err != nil {
 		return nil, err
 	}
 	if len(mine.Files) == 0 {
 		return nil, nil
 	}
-	head, me := r.Head(), r.Branch()
-	done := map[string]bool{me: true, "origin/" + me: true, base: true, strings.TrimPrefix(base, "origin/"): true}
 	var out []Peer
-	consider := func(name string, theirs *Delta) {
+	err = p.others(func(name string, theirs *Delta) {
 		if pr := p.compare(mine, theirs); len(pr.Links) > 0 {
 			pr.Name = name
 			out = append(out, pr)
 		}
+	})
+	sort.SliceStable(out, func(i, j int) bool { return out[i].worst > out[j].worst })
+	return out, err
+}
+
+// Busy lists other branches and worktrees that change any of these files.
+func (p *Project) Busy(files []int) ([]string, error) {
+	want := map[string]bool{}
+	for _, f := range files {
+		want[p.Ix.Files[f].Path] = true
 	}
+	var out []string
+	err := p.others(func(name string, theirs *Delta) {
+		var hit []string
+		for _, f := range theirs.Files {
+			if want[f] {
+				hit = append(hit, f)
+			}
+		}
+		if len(hit) > 0 {
+			out = append(out, name+": "+some(hit, 3))
+		}
+	})
+	return out, err
+}
+
+// others visits every other worktree and unmerged branch.
+func (p *Project) others(visit func(name string, theirs *Delta)) error {
+	r := p.Repo
+	base := r.DefaultBranch()
+	if base == "" {
+		return fmt.Errorf("no main or master branch to compare with")
+	}
+	baseCommit, err := r.Commit(base)
+	if err != nil {
+		return err
+	}
+	head, me := r.Head(), r.Branch()
+	done := map[string]bool{me: true, "origin/" + me: true, base: true, strings.TrimPrefix(base, "origin/"): true}
 	for _, w := range r.Worktrees() {
 		if same(w.Path, r.Root) {
 			continue
@@ -73,7 +100,7 @@ func (p *Project) Peers() ([]Peer, error) {
 			name += " (" + w.Branch + ")"
 			done[w.Branch] = true
 		}
-		consider(name, theirs)
+		visit(name, theirs)
 	}
 	seen := map[string]bool{head: true}
 	for _, b := range r.Branches(maxBranches) {
@@ -93,10 +120,9 @@ func (p *Project) Peers() ([]Peer, error) {
 		if err != nil {
 			continue
 		}
-		consider("branch "+b, theirs)
+		visit("branch "+b, theirs)
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].worst > out[j].worst })
-	return out, nil
+	return nil
 }
 
 func same(a, b string) bool {
