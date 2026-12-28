@@ -54,7 +54,13 @@ func TestAgentComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := AgentOptions{Test: "sh run.sh", Tasks: 5, Limit: time.Minute, MaxCost: 1, Log: io.Discard, Moor: "/bin/echo", Command: filepath.Join(t.TempDir(), "agent")}
+	o := AgentOptions{Test: "sh run.sh", Tasks: 5, Limit: time.Minute, MaxCost: 1, Log: io.Discard, Command: filepath.Join(t.TempDir(), "agent")}
+	// A script, because some systems tell their tools apart by name, and
+	// those do not work under another one.
+	o.Moor = filepath.Join(t.TempDir(), "moor")
+	if err := os.WriteFile(o.Moor, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	ts, err := AgentTasks(r, o)
 	if err != nil || len(ts) != 1 || ts[0].Hash != fix {
 		t.Fatalf("want the one fix its tests can judge: %+v %v", ts, err)

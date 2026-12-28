@@ -1,6 +1,7 @@
 package lang
 
 import (
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -285,5 +286,24 @@ func TestHalfTypedGoVar(t *testing.T) {
 	for _, s := range []string{"package a\nvar x, y = [](\n", "package a\nvar (\n x = [](\n", "package a\nconst x, y = (\n"} {
 		read("a.go", []byte(s))
 		Questions("a.go", []byte(s), nil)
+	}
+}
+
+func TestClosingsAgreesWithClosing(t *testing.T) {
+	t.Parallel()
+	rnd := rand.New(rand.NewSource(1))
+	for n := 0; n < 3000; n++ {
+		toks := make([]token, rnd.Intn(14))
+		for i := range toks {
+			toks[i] = token{kind: tPunct, text: []string{"(", ")", "[", "}", "{", ",", "x"}[rnd.Intn(7)]}
+			if toks[i].text == "x" {
+				toks[i].kind = tIdent
+			}
+		}
+		for i, got := range closings(toks) {
+			if want := closing(toks, i); got != want {
+				t.Fatalf("%v at %d: %d, want %d", toks, i, got, want)
+			}
+		}
 	}
 }

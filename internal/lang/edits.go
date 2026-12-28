@@ -313,6 +313,29 @@ func closing(toks []token, i int) int {
 	return len(toks)
 }
 
+// closings gives what closing would answer for every token, in one pass.
+func closings(toks []token) []int {
+	out := make([]int, len(toks)+1)
+	out[len(toks)] = len(toks)
+	var ends []int // of the brackets that are open, read from the back
+	for i := len(toks) - 1; i >= 0; i-- {
+		out[i] = out[i+1]
+		if toks[i].kind != tPunct {
+			continue
+		}
+		switch toks[i].text {
+		case "(", "[", "{":
+			out[i] = len(toks)
+			if n := len(ends); n > 0 {
+				out[i], ends = ends[n-1], ends[:n-1]
+			}
+		case ")", "]", "}":
+			out[i], ends = i, append(ends, i)
+		}
+	}
+	return out
+}
+
 // condition is an if or while test, with whether its body leaves early.
 type condition struct {
 	toks  []token

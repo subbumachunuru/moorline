@@ -154,6 +154,8 @@ func before(toks []token, i int) (from int, name string) {
 
 func (a *asker) run() {
 	toks := a.p.toks
+	ends := closings(toks)
+	closing := func(i int) int { return ends[min(i, len(toks))] }
 	at := func(i int) token {
 		if i >= 0 && i < len(toks) {
 			return toks[i]
@@ -169,16 +171,16 @@ func (a *asker) run() {
 		}
 		j := i + 1
 		if at(j).text == "(" && (t.text == "forEach" || t.text == "map") {
-			loops = append(loops, [2]int{j, closing(toks, j)})
+			loops = append(loops, [2]int{j, closing(j)})
 			continue
 		}
 		for j < len(toks) && toks[j].text != "{" && !(toks[j].text == ":" && a.lang == "python") {
 			if toks[j].text == "(" {
-				j = closing(toks, j)
+				j = closing(j)
 			}
 			j++
 		}
-		end := closing(toks, j)
+		end := closing(j)
 		if a.lang == "python" {
 			end = j + 1
 			for end < len(toks) && !(toks[end].first && toks[end].indent <= t.indent) {
@@ -225,7 +227,7 @@ func (a *asker) run() {
 			}
 			name := show(toks[i+1:end+1], 60)
 			if at(end).text == "len" || at(end).text == "float64" {
-				stop := closing(toks, end+1)
+				stop := closing(end + 1)
 				name = show(toks[i+1:min(stop+1, len(toks))], 60)
 				end = max(i+1, stop-1)
 			}
@@ -234,14 +236,14 @@ func (a *asker) run() {
 			}
 		case t.text == "[" && t.kind == tPunct && prev.kind == tIdent && !keywords["js"][prev.text]:
 			first := next.text == "0" && at(i+2).text == "]"
-			last := next.text == "-" && at(i+2).text == "1" || next.kind == tIdent && count(toks[i:min(len(toks), i+10)], "length", "len") > 0 && at(closing(toks, i)-1).text == "1"
+			last := next.text == "-" && at(i+2).text == "1" || next.kind == tIdent && count(toks[i:min(len(toks), i+10)], "length", "len") > 0 && at(closing(i)-1).text == "1"
 			if _, name := before(toks, i-1); (first || last) && a.open("empty", t.line) && !a.guarded(prev.text) && name != "args" {
 				which := map[bool]string{true: "first", false: "last"}[first]
 				a.ask("empty", t.line, "Takes the %s item of `%s`. What if there are none?", which, name)
 			}
 		case t.kind != tIdent:
 		case call && (t.text == "find" || t.text == "querySelector" || t.text == "getElementById") && prev.text == ".":
-			if end := closing(toks, i+1); at(end+1).text == "." && at(end+2).kind == tIdent && a.lang != "go" {
+			if end := closing(i + 1); at(end+1).text == "." && at(end+2).kind == tIdent && a.lang != "go" {
 				a.ask("missing", t.line, "Uses the result of %s() right away. What if nothing is found?", t.text)
 			}
 		case call && (t.text == "unwrap" || t.text == "first" || t.text == "orElseThrow") && prev.text == "." && (t.text != "first" || a.lang == "kotlin"):
