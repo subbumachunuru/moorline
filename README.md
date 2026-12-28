@@ -176,7 +176,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: subbumachunuru/moorline@v0.3.0
+      - uses: subbumachunuru/moorline@v0.3.1
         # with:
         #   fail-on: critical
 ```
