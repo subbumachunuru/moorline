@@ -288,53 +288,127 @@ func (ix *Index) spread(hits []Hit) {
 	}
 }
 
-// BestSymbols picks the symbols of a file that match a request, best first.
-func (ix *Index) BestSymbols(file int, query string, limit int) []int {
-	s := ix.searcher()
+// SymHit is one ranked symbol.
+type SymHit struct {
+	Sym   int
+	Score float64
+}
+
+// kindWeight favours code that runs: that is what most requests change.
+var kindWeight = map[string]float64{"func": 1, "method": 1, "class": 0.25, "type": 0.25, "var": 0.15}
+
+// Symbols ranks symbols across all the files that hits found, best first. A
+// symbol counts for the words it shares with the request, for how well its
+// file fits, and for being used by another symbol that fits.
+//
+// Long functions change more often, so long says how much length counts: 1
+// for a list of names, where each costs the same, and 0 to print the code.
+//
+// Two ideas did not help and are left out on purpose: matching the words in
+// function bodies, and the words of each function's own past commits.
+func (ix *Index) Symbols(query string, hits []Hit, long float64) []SymHit {
+	terms := queryTerms(query)
+	wantsTests := terms["test"] || terms["spec"]
+	score := map[int]float64{}
+	for _, h := range hits {
+		if f := ix.Files[h.File]; f.Lang == "text" || f.Test && !wantsTests {
+			continue
+		}
+		for _, id := range ix.bySym[h.File] {
+			s := ix.Syms[id]
+			fit := ix.match(id, query, terms, 2) + 0.5 + long*math.Log(1+float64(s.End-s.Line))
+			score[id] = kindWeight[s.Kind] * fit * math.Pow(0.15+h.Score, 1.5)
+		}
+	}
+	list := sorted(score)
+	gain := map[int]float64{}
+	for _, x := range list[:min(15, len(list))] {
+		for _, e := range ix.Out[x.Sym] {
+			if _, ok := score[e.To]; ok && e.To != x.Sym {
+				gain[e.To] = math.Max(gain[e.To], 0.1*x.Score)
+			}
+		}
+	}
+	for id, g := range gain {
+		score[id] += g
+	}
+	return sorted(score)
+}
+
+func sorted(score map[int]float64) []SymHit {
+	list := make([]SymHit, 0, len(score))
+	for id, v := range score {
+		if v > 0 {
+			list = append(list, SymHit{id, v})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].Score > list[j].Score || list[i].Score == list[j].Score && list[i].Sym < list[j].Sym
+	})
+	return list
+}
+
+func queryTerms(query string) map[string]bool {
 	terms := map[string]bool{}
 	for _, w := range lang.Words(query) {
 		terms[w] = true
 	}
-	type scored struct {
-		id int
-		v  float64
-	}
-	var list []scored
-	for _, id := range ix.bySym[file] {
-		sym := ix.Syms[id]
-		got := map[string]float64{}
-		add := func(text string, w float64) {
-			for _, t := range lang.Words(text) {
-				if terms[t] {
-					got[t] = math.Max(got[t], w)
-				}
+	return terms
+}
+
+// match scores the words a symbol shares with a request. uses is the weight
+// of the names it uses.
+func (ix *Index) match(id int, query string, terms map[string]bool, uses float64) float64 {
+	df := ix.searcher().df
+	sym := ix.Syms[id]
+	got := map[string]float64{}
+	add := func(text string, w float64) {
+		for _, t := range lang.Words(text) {
+			if terms[t] {
+				got[t] = math.Max(got[t], w)
 			}
 		}
-		add(sym.Name, 4)
-		add(sym.Owner, 1)
-		add(sym.Doc, 2)
-		for _, r := range sym.Refs {
-			add(r.Name, 1)
-		}
-		v := 0.0
-		for t, w := range got {
-			v += w * math.Log(1+float64(len(ix.Files))/float64(1+s.df[t]))
-		}
-		if strings.Contains(query, sym.Name) && looksLikeCode(sym.Name) {
-			v += 50
-		}
-		if sym.Kind == "var" {
-			v *= 0.5
-		}
-		if v > 0 {
-			list = append(list, scored{id, v})
+	}
+	add(sym.Name, 4)
+	add(sym.Owner, 1)
+	add(sym.Doc, 2)
+	for _, r := range sym.Refs {
+		add(r.Name, uses)
+	}
+	v := 0.0
+	for _, t := range sortedKeys(got) { // in a fixed order, so sums never differ
+		v += got[t] * math.Log(1+float64(len(ix.Files))/float64(1+df[t]))
+	}
+	if looksLikeCode(sym.Name) && strings.Contains(query, sym.Name) {
+		v += 50
+	}
+	return v
+}
+
+func sortedKeys(m map[string]float64) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// BestSymbols picks the symbols of a file that match a request, best first.
+func (ix *Index) BestSymbols(file int, query string, limit int) []int {
+	terms := queryTerms(query)
+	score := map[int]float64{}
+	for _, id := range ix.bySym[file] {
+		score[id] = ix.match(id, query, terms, 1)
+		if ix.Syms[id].Kind == "var" {
+			score[id] *= 0.5
 		}
 	}
-	sort.SliceStable(list, func(a, b int) bool { return list[a].v > list[b].v })
+	list := sorted(score)
 	var out []int
 	for _, x := range list[:min(limit, len(list))] {
-		if x.v >= list[0].v*0.2 {
-			out = append(out, x.id)
+		if x.Score >= list[0].Score*0.2 {
+			out = append(out, x.Sym)
 		}
 	}
 	return out

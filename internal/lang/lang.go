@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"hash/fnv"
 	"path"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Ref is a name used by a piece of code, with the qualifier before the dot.
@@ -127,6 +130,44 @@ func Detect(p string) string {
 	}
 	return ""
 }
+
+// Plain reports whether a path has only characters that can be seen. Others,
+// such as a line break, are used to forge output, and are never needed.
+func Plain(p string) bool {
+	for _, r := range p {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return utf8.ValidString(p)
+}
+
+// ShowPath is a path as it can be printed: on one line, with nothing unseen.
+func ShowPath(p string) string {
+	if Plain(p) {
+		return p
+	}
+	return strconv.Quote(p)
+}
+
+// Visible replaces control characters in a line, all but tabs. They could
+// start a new line or move the cursor where the text is shown.
+func Visible(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t' || unicode.IsPrint(r) || r == utf8.RuneError:
+			return r
+		case r < 0x20:
+			return 0x2400 + r // its picture, such as ␍
+		case unicode.Is(unicode.Zs, r):
+			return ' '
+		}
+		return '\uFFFD'
+	}, s)
+}
+
+// Clean makes one line of foreign text safe to print.
+func Clean(s string) string { return Visible(HideSecrets(s)) }
 
 // IsTest reports whether a path looks like a test.
 func IsTest(p string) bool {
@@ -310,7 +351,14 @@ func typeRefs(refs []Ref, types map[string]string) []Ref {
 }
 
 func oneLine(s string, max int) string {
-	s = strings.Join(strings.Fields(s), " ")
+	if strings.ContainsAny(s, "\"'`") || strings.Contains(s, "KEY-----") {
+		s = HideSecrets(s) // before a cut could make a secret hard to see
+	}
+	return Short(strings.Join(strings.Fields(s), " "), max)
+}
+
+// Short cuts a text to at most max characters.
+func Short(s string, max int) string {
 	if r := []rune(s); len(r) > max {
 		return string(r[:max-1]) + "…"
 	}

@@ -4,6 +4,8 @@
 package notes
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path"
@@ -18,12 +20,23 @@ import (
 // Dir is where notes live, relative to the repository root.
 const Dir = ".moor/notes"
 
-// Types are the kinds of note.
-var Types = []string{"decision", "rule", "gotcha", "concept"}
+// Types are the kinds of note. A lesson says what went wrong once, and what
+// to look for. A dismissed note is a review finding that was checked and is
+// wrong. An area sums up one part of the project.
+var Types = []string{"decision", "rule", "gotcha", "concept", Lesson, Dismissed, Area}
+
+const (
+	Lesson    = "lesson"
+	Dismissed = "dismissed"
+	Area      = "area"
+)
+
+// MaxSummary keeps area summaries short, in characters: they are read often.
+const MaxSummary = 1500
 
 // Anchor ties a note to a file or to one symbol in it.
 type Anchor struct {
-	Target    string // "path" or "path#Symbol"
+	Target    string // "path", "path#Symbol", or "folder/" for an area
 	Sig, Body string
 }
 
@@ -40,6 +53,9 @@ type Note struct {
 	Require  []string // files that must change when the scope changes
 	Severity string   // error or warn
 	Body     string
+	Source   string   // where a lesson comes from, such as "commit 1a2b3c4d5"
+	Finding  string   // for dismissed notes: the kind of moor check finding it answers
+	Draft    bool     // waits for a person's yes, and is not used until then
 	extra    []string // header lines moorline does not know
 }
 
@@ -100,6 +116,15 @@ func Parse(id, text string) (*Note, error) {
 			n.Require = append(n.Require, v)
 		case "severity":
 			n.Severity = v
+		case "source":
+			n.Source = v
+		case "finding":
+			n.Finding = v
+		case "status":
+			if v != "draft" {
+				return nil, fmt.Errorf("note %s: status can only be draft; leave it out for a note in use", id)
+			}
+			n.Draft = true
 		default:
 			n.extra = append(n.extra, l)
 		}
@@ -129,7 +154,16 @@ func (n *Note) Validate() error {
 	if len(n.Require) > 0 && len(n.Scope) == 0 {
 		return fmt.Errorf("note %s: require needs a scope, to say which changes it applies to", n.ID)
 	}
-	for _, v := range append(append([]string{n.Title, n.Type}, n.Scope...), n.Require...) {
+	if n.Type == Dismissed && (len(n.Anchors) == 0 || strings.TrimSpace(n.Body) == "") {
+		return fmt.Errorf("note %s: a dismissed finding needs an anchor, and a body that says why it is wrong", n.ID)
+	}
+	if n.Type == Area && (len(n.Anchors) != 1 || !strings.HasSuffix(n.Anchors[0].Target, "/")) {
+		return fmt.Errorf("note %s: an area needs one anchor, a folder that ends in /", n.ID)
+	}
+	if n.Type == Area && len(n.Body) > MaxSummary {
+		return fmt.Errorf("note %s: an area summary can have %d characters, and this one has %d", n.ID, MaxSummary, len(n.Body))
+	}
+	for _, v := range append(append([]string{n.Title, n.Type, n.Source, n.Finding}, n.Scope...), n.Require...) {
 		if strings.ContainsAny(v, "\n\r") {
 			return fmt.Errorf("note %s: header values must be on one line", n.ID)
 		}
@@ -212,6 +246,11 @@ func (n *Note) String() string {
 	}
 	if n.Severity != "warn" {
 		line("severity", n.Severity)
+	}
+	line("source", n.Source)
+	line("finding", n.Finding)
+	if n.Draft {
+		line("status", "draft")
 	}
 	for _, x := range n.extra {
 		b.WriteString(x + "\n")
@@ -327,6 +366,17 @@ func (s State) String() string {
 
 // Check compares an anchor with the index. For Moved, at is the new target.
 func (a Anchor) Check(ix *index.Index) (st State, at string) {
+	if strings.HasSuffix(a.Target, "/") {
+		switch now := ix.AreaPrint(strings.TrimSuffix(a.Target, "/")); {
+		case now == "":
+			return Gone, ""
+		case a.Sig == "":
+			return Unverified, ""
+		case a.Sig != now:
+			return SigChanged, ""
+		}
+		return Fresh, ""
+	}
 	p, sym, isSym := strings.Cut(a.Target, "#")
 	fi, ok := ix.ByPath[p]
 	if !isSym {
@@ -346,6 +396,9 @@ func (a Anchor) Check(ix *index.Index) (st State, at string) {
 		return compare(a, ix.Files[fi].Outline(), ix.Files[fi].Hash), ""
 	}
 	if ok {
+		if sig, body, n := overloads(ix, fi, sym); n > 1 && a.Sig == sig {
+			return compare(a, sig, body), "" // made for all of them together
+		}
 		found := false
 		worst := Fresh
 		for _, id := range ix.SymbolsOf(fi) {
@@ -378,6 +431,39 @@ func (a Anchor) Check(ix *index.Index) (st State, at string) {
 	return Gone, ""
 }
 
+// overloads fingerprints all definitions of a name in a file together.
+func overloads(ix *index.Index, file int, sym string) (sig, body string, n int) {
+	for _, id := range ix.SymbolsOf(file) {
+		if s := ix.Syms[id]; s.Qual() == sym {
+			sig, body = sig+s.SigHash, body+s.BodyHash
+			n++
+		}
+	}
+	if n > 1 {
+		short := func(s string) string {
+			h := sha256.Sum256([]byte(s))
+			return hex.EncodeToString(h[:5])
+		}
+		sig, body = short(sig), short(body)
+	}
+	return sig, body, n
+}
+
+// Exact reports whether the code is just as it was, every overload of it.
+// Check is content when one of them matches; a dismissal must not be.
+func (a Anchor) Exact(ix *index.Index) bool {
+	if p, sym, ok := strings.Cut(a.Target, "#"); ok {
+		fi, ok := ix.ByPath[p]
+		if !ok {
+			return false
+		}
+		sig, body, n := overloads(ix, fi, sym)
+		return n > 0 && a.Sig == sig && a.Body == body
+	}
+	st, _ := a.Check(ix)
+	return st == Fresh
+}
+
 func compare(a Anchor, sig, body string) State {
 	switch {
 	case a.Sig != sig:
@@ -408,6 +494,13 @@ func (n *Note) Verify(ix *index.Index) error {
 		if st, at := a.Check(ix); st == Moved {
 			a.Target = at
 		}
+		if strings.HasSuffix(a.Target, "/") {
+			if a.Sig = ix.AreaPrint(strings.TrimSuffix(a.Target, "/")); a.Sig == "" {
+				return fmt.Errorf("note %s: %s is not an area of this project: moor area lists them", n.ID, a.Target)
+			}
+			a.Body = a.Sig
+			continue
+		}
 		p, sym, isSym := strings.Cut(a.Target, "#")
 		fi, ok := ix.ByPath[p]
 		if !ok {
@@ -435,6 +528,9 @@ func (n *Note) Verify(ix *index.Index) error {
 				hint = " (did you mean " + strings.Join(near, " or ") + "?)"
 			}
 			return fmt.Errorf("note %s: %s defines no %s%s", n.ID, p, sym, hint)
+		}
+		if n.Type == Dismissed {
+			a.Sig, a.Body, _ = overloads(ix, fi, sym)
 		}
 	}
 	n.Anchors = out

@@ -1,6 +1,8 @@
 package work
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"path"
@@ -98,7 +100,7 @@ func renderNote(h NoteHit, full bool) string {
 			body = string(r)
 		}
 	}
-	s := fmt.Sprintf("- %s: %s (%s)%s\n", n.Type, n.Title, n.ID, warn)
+	s := fmt.Sprintf("- %s: %s (%s)%s\n", n.Type, lang.Short(n.Title, 160), n.ID, warn)
 	var about []string
 	for _, a := range n.Anchors {
 		about = append(about, a.Target)
@@ -117,19 +119,80 @@ type Context struct {
 	Text  string
 	Files []string
 	Notes []string // note ids shown
+	Syms  []int    // symbols listed
+}
+
+// ContextBudget is how much Context prints when nobody says otherwise.
+const ContextBudget = 1000
+
+// searchDepth is how many files the ranking of symbols looks into.
+const searchDepth = 60
+
+// Seen is what one agent session was already given. It lets moorline send
+// only what is new. A nil Seen means that nothing was sent yet.
+type Seen struct {
+	Notes  map[string]bool   `json:"notes"`
+	Listed map[string]string `json:"listed"` // symbol -> the signature it was listed with
+	Code   map[string]string `json:"code"`   // symbol -> hash of the text that was printed in full
+}
+
+// key names one symbol, also when overloads share its path and name.
+func (p *Project) key(id int) string { return p.Ix.ID(id) + " " + p.Ix.Syms[id].SigHash }
+
+func (s *Seen) listed(p *Project, id int) bool {
+	return s != nil && s.Listed[p.key(id)] == p.Ix.Syms[id].SigHash
+}
+
+// printed compares the text itself and not its fingerprint, which leaves
+// comments out: a new warning in a comment is something new to read.
+func (s *Seen) printed(p *Project, id int, text string) bool {
+	return s != nil && s.Code[p.key(id)] == textHash(text)
+}
+
+func textHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:8])
+}
+
+func (s *Seen) note(id string) bool { return s != nil && s.Notes[id] }
+
+// AddListed, AddCode and AddNotes record what was just sent.
+func (s *Seen) AddListed(p *Project, ids []int) {
+	if s.Listed == nil {
+		s.Listed = map[string]string{}
+	}
+	for _, id := range ids {
+		s.Listed[p.key(id)] = p.Ix.Syms[id].SigHash
+	}
+}
+
+func (s *Seen) AddCode(r *Reading) {
+	if s.Code == nil {
+		s.Code = map[string]string{}
+	}
+	for k, h := range r.sent {
+		s.Code[k] = h
+	}
+}
+
+func (s *Seen) AddNotes(ids []string) {
+	if s.Notes == nil {
+		s.Notes = map[string]bool{}
+	}
+	for _, id := range ids {
+		s.Notes[id] = true
+	}
 }
 
 // Context packs the most useful facts for a request into a token budget.
-// skipNotes holds notes the session has already seen.
-func (p *Project) Context(query string, budget int, skipNotes map[string]bool) *Context {
-	hits := p.Ix.Search(query, index.Full, 10)
+func (p *Project) Context(query string, budget int, seen *Seen) *Context {
+	hits := p.Ix.Search(query, index.Full, searchDepth)
 	c := &Context{}
 	var b strings.Builder
-	room := func(s string) bool { return Tokens(b.String()+s) <= budget }
 
 	first := true
-	for _, h := range p.NotesFor(query, hits, 6) {
-		if skipNotes[h.Note.ID] {
+	for _, h := range p.NotesFor(query, hits[:min(10, len(hits))], 6) {
+		if seen.note(h.Note.ID) {
 			continue
 		}
 		s := renderNote(h, false)
@@ -144,60 +207,156 @@ func (p *Project) Context(query string, budget int, skipNotes map[string]bool) *
 		b.WriteString(s)
 		c.Notes = append(c.Notes, h.Note.ID)
 	}
-
-	for i, h := range hits {
-		if h.Score < hits[0].Score*0.2 {
-			break
-		}
-		s := ""
-		if i == 0 {
-			s = "Code most likely involved, best first:\n"
-		}
-		s += p.renderFile(h, query, i < 4)
-		if !room(s) {
-			if s = fmt.Sprintf("%s\n", p.Ix.Files[h.File].Path); i == 0 || !room(s) {
-				break
-			}
-		}
-		b.WriteString(s)
-		c.Files = append(c.Files, p.Ix.Files[h.File].Path)
+	if len(hits) == 0 {
+		c.Text = b.String()
+		return c
 	}
-	c.Text = b.String()
+	if s := p.areaLine(hits[0].File); Tokens(b.String()+s) <= budget/2 {
+		b.WriteString(s)
+	}
+	l := p.listing(query, hits, budget-Tokens(b.String()), "Code most likely involved, best first:\n", seen, nil)
+	b.WriteString(l.text)
+	c.Text, c.Files, c.Syms = b.String(), l.files, l.syms
 	return c
 }
 
-func (p *Project) renderFile(h index.Hit, query string, detail bool) string {
-	f := p.Ix.Files[h.File]
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s", f.Path)
-	if len(h.Why) > 0 {
-		fmt.Fprintf(&b, "  (%s)", strings.Join(h.Why[:min(2, len(h.Why))], "; "))
-	}
-	b.WriteString("\n")
-	n := 2
-	if detail {
-		n = 4
-	}
-	for _, id := range p.Ix.BestSymbols(h.File, query, n) {
-		s := p.Ix.Syms[id]
-		fmt.Fprintf(&b, "  L%d-%d %s\n", s.Line, s.End, s.Sig)
-	}
-	if !detail {
-		return b.String()
-	}
-	if ts := p.testsFor(h.File); len(ts) > 0 {
-		fmt.Fprintf(&b, "  tests: %s\n", strings.Join(ts[:min(3, len(ts))], ", "))
-	}
-	var with []string
-	for _, pt := range p.Ix.Hist.Partners(f.Path) {
-		if i, ok := p.Ix.ByPath[pt.Path]; ok && !p.Ix.Files[i].Test && len(with) < 3 {
-			with = append(with, fmt.Sprintf("%s (%d of %d commits)", pt.Path, pt.Shared, pt.Total))
+type listing struct {
+	text  string
+	files []string
+	syms  []int
+}
+
+// symLine is one symbol in a list: where it is and how it is declared.
+func symLine(s index.Sym) string {
+	return fmt.Sprintf("  L%d-%d %s\n", s.Line, s.End, lang.Short(s.Sig, 110))
+}
+
+// listing names the symbols that fit a request best, grouped by file, within
+// a budget. Symbols are chosen across the whole project and not a fixed
+// number for each file: one file often holds most of what a request needs.
+//
+// Symbols in skip are left out. Those the session has seen in a list are only
+// named.
+func (p *Project) listing(query string, hits []index.Hit, budget int, title string, seen *Seen, skip map[int]bool) listing {
+	near := hits[:0:0]
+	for i, h := range hits {
+		if i < 10 && h.Score >= hits[0].Score*0.2 {
+			near = append(near, h)
 		}
 	}
-	if len(with) > 0 {
-		fmt.Fprintf(&b, "  usually changes with: %s\n", strings.Join(with, ", "))
+	why := map[int]string{}
+	for _, h := range near {
+		if len(h.Why) > 0 {
+			why[h.File] = "  (" + h.Why[0] + ")"
+		}
 	}
-	return b.String()
+	head := func(f int) string { return p.Ix.Files[f].Path + why[f] + "\n" }
+
+	// Paths come first: a file that is missing cannot be found, while a
+	// symbol that is missing can be looked up.
+	used := Tokens(title)
+	picked := map[int][]int{}
+	var order []int
+	var l listing
+	take := func(f int) bool {
+		if _, ok := picked[f]; ok {
+			return true
+		}
+		if t := Tokens(head(f)); used+t <= budget {
+			used += t
+			picked[f] = nil
+			order = append(order, f)
+			return true
+		}
+		return false
+	}
+	if len(near) == 0 || !take(near[0].File) {
+		return l
+	}
+	ranked := p.Ix.Symbols(query, hits, 1)
+	extras := p.extras(near)
+	reserve := 0
+	for _, h := range near {
+		reserve += Tokens(head(h.File)) + Tokens(extras[h.File])
+	}
+	reserve = min(reserve, budget/3)
+	var before []string
+	for _, x := range ranked {
+		if x.Score < ranked[0].Score*symFloor {
+			break
+		}
+		if skip[x.Sym] {
+			continue
+		}
+		s := p.Ix.Syms[x.Sym]
+		if seen.listed(p, x.Sym) {
+			if len(before) < 8 {
+				before = append(before, s.Qual())
+			}
+			continue
+		}
+		t := Tokens(symLine(s))
+		if used+t > budget-reserve || !take(s.File) {
+			break
+		}
+		used += t
+		picked[s.File] = append(picked[s.File], x.Sym)
+		l.syms = append(l.syms, x.Sym)
+	}
+	for _, h := range near {
+		if !take(h.File) {
+			break
+		}
+	}
+	for f, t := range extras {
+		if _, ok := picked[f]; !ok || used+Tokens(t) > budget {
+			delete(extras, f)
+			continue
+		}
+		used += Tokens(t)
+	}
+	var b strings.Builder
+	b.WriteString(title)
+	for _, f := range order {
+		b.WriteString(head(f))
+		sort.Slice(picked[f], func(i, j int) bool { return p.Ix.Syms[picked[f][i]].Line < p.Ix.Syms[picked[f][j]].Line })
+		for _, id := range picked[f] {
+			b.WriteString(symLine(p.Ix.Syms[id]))
+		}
+		b.WriteString(extras[f])
+		l.files = append(l.files, p.Ix.Files[f].Path)
+	}
+	if s := "Listed before, and still relevant: " + strings.Join(before, ", ") + "\n"; len(before) > 0 && used+Tokens(s) <= budget {
+		b.WriteString(s)
+	}
+	l.text = b.String()
+	return l
+}
+
+// symFloor leaves out symbols that fit far worse than the best one.
+const symFloor = 0.04
+
+// extras says, for the best files, which tests cover them and what usually
+// changes with them.
+func (p *Project) extras(near []index.Hit) map[int]string {
+	out := map[int]string{}
+	for _, h := range near[:min(3, len(near))] {
+		var b strings.Builder
+		if ts := p.testsFor(h.File); len(ts) > 0 {
+			fmt.Fprintf(&b, "  tests: %s\n", strings.Join(ts[:min(2, len(ts))], ", "))
+		}
+		var with []string
+		for _, pt := range p.Ix.Hist.Partners(p.Ix.Files[h.File].Path) {
+			if i, ok := p.Ix.ByPath[pt.Path]; ok && !p.Ix.Files[i].Test && len(with) < 2 {
+				with = append(with, fmt.Sprintf("%s (%d of %d commits)", pt.Path, pt.Shared, pt.Total))
+			}
+		}
+		if len(with) > 0 {
+			fmt.Fprintf(&b, "  usually changes with: %s\n", strings.Join(with, ", "))
+		}
+		out[h.File] = b.String()
+	}
+	return out
 }
 
 // testsFor lists tests that use a file, the strongest link first.

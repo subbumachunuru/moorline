@@ -121,7 +121,7 @@ func (p *Project) Plan(request string) *Plan {
 	}
 	picked := map[int]bool{}
 	for i, f := range main {
-		src, err := p.Read(p.Ix.Files[f].Path)
+		src, err := p.File(p.Ix.Files[f].Path)
 		if err != nil {
 			continue
 		}

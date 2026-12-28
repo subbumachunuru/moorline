@@ -44,11 +44,11 @@ func NewHistory(log []gitx.LogEntry) *History {
 			continue
 		}
 		words := lang.Words(c.Subject)
-		isFix := IsFix(c.Subject)
+		isFix, subject := IsFix(c.Subject), lang.Clean(c.Subject)
 		for _, f := range c.Files {
 			h.Commits[f]++
 			if isFix && len(h.Fixes[f]) < 8 {
-				h.Fixes[f] = append(h.Fixes[f], c.Subject)
+				h.Fixes[f] = append(h.Fixes[f], subject)
 			}
 			if h.Words[f] == nil {
 				h.Words[f], h.Pairs[f] = map[string]float64{}, map[string]int{}

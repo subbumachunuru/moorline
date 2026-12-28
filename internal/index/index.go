@@ -44,6 +44,7 @@ type Index struct {
 	Deps, Users []map[int]float64
 	Hist        *History
 	search      *searcher
+	areas       map[string][]int
 }
 
 type cached struct {
@@ -93,7 +94,7 @@ func Load(r *gitx.Repo) (*Index, error) {
 				fresh := ok && c.Size == st.Size() && c.MTime == st.ModTime().UnixNano()
 				if !fresh {
 					b, err := r.Read(p)
-					if err != nil || isBinary(b) {
+					if err != nil || !gitx.IsText(b) {
 						continue
 					}
 					c = cached{st.Size(), st.ModTime().UnixNano(), lang.Parse(p, b)}
@@ -107,7 +108,7 @@ func Load(r *gitx.Repo) (*Index, error) {
 		}()
 	}
 	for _, p := range paths {
-		if lang.Detect(p) != "" {
+		if lang.Detect(p) != "" && lang.Plain(p) {
 			work <- p
 		}
 	}
@@ -117,15 +118,6 @@ func Load(r *gitx.Repo) (*Index, error) {
 		saveGob(cachePath, next) // a lost cache only costs time
 	}
 	return Build(files, loadHistory(r), ModuleMap(files, r.Read)), nil
-}
-
-func isBinary(b []byte) bool {
-	for i := 0; i < len(b) && i < 8000; i++ {
-		if b[i] == 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func saveGob(p string, v any) error {

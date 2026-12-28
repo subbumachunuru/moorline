@@ -32,6 +32,7 @@ func orders() map[string]string {
 
 // Every mistake here is one that a reviewer would want to hear about.
 func TestMistakesAreSeen(t *testing.T) {
+	t.Parallel()
 	edit := func(a, b string) map[string]string {
 		if !strings.Contains(orderTS, a) {
 			t.Fatalf("the test looks for %q, which is not there", a)
@@ -76,6 +77,7 @@ func TestMistakesAreSeen(t *testing.T) {
 
 // The other half of the job is to say nothing about ordinary work.
 func TestOrdinaryChangesStayQuiet(t *testing.T) {
+	t.Parallel()
 	test := orders()["src/order.test.ts"] + "test('more', () => { canRefund({ role: 'admin' }, o) })\n"
 	cases := []struct {
 		name string
@@ -102,6 +104,7 @@ func TestOrdinaryChangesStayQuiet(t *testing.T) {
 
 // A secret must never be repeated in a report, a log or a pull request.
 func TestSecretsAreNotPrinted(t *testing.T) {
+	t.Parallel()
 	key := "AKIA" + "QYLPMN5HFIQR7XYZ"
 	r := newRepo(t, orders())
 	r.write(map[string]string{"src/key.ts": "export const key = '" + key + "'\n"})
@@ -111,6 +114,7 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 }
 
 func TestNewConstantInAGroup(t *testing.T) {
+	t.Parallel()
 	src := "package s\n\ntype State int\n\nconst (\n\tOpen State = iota\n\tPaid\n)\n"
 	r := newRepo(t, map[string]string{"go.mod": "module x\n", "s/s.go": src,
 		"s/name.go": "package s\n\nfunc Name(s State) string {\n\tswitch s {\n\tcase Open:\n\t\treturn \"open\"\n\tcase Paid:\n\t\treturn \"paid\"\n\t}\n\treturn \"\"\n}\n"})

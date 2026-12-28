@@ -286,18 +286,18 @@ func (p *Project) Show(target string) (string, error) {
 				b.WriteString(renderNote(NoteHit{n, 0, n.State(p.Ix)}, false))
 			}
 		}
-		return b.String(), nil
+		return HideSecrets(b.String()), nil
 	}
 	if len(syms) > 4 {
 		fmt.Fprintf(&b, "%d symbols match. Name one of them:\n", len(syms))
 		for _, id := range syms {
 			fmt.Fprintf(&b, "  %s\n", p.Ix.ID(id))
 		}
-		return b.String(), nil
+		return HideSecrets(b.String()), nil
 	}
 	for _, id := range syms {
 		s := p.Ix.Syms[id]
-		src, err := p.Read(p.Ix.Path(id))
+		src, err := p.File(p.Ix.Path(id))
 		if err != nil {
 			return "", err
 		}
@@ -331,7 +331,7 @@ func (p *Project) Show(target string) (string, error) {
 		}
 		b.WriteString("\n")
 	}
-	return b.String(), nil
+	return HideSecrets(b.String()), nil
 }
 
 // StaleNotes lists notes whose code is no longer what it was.

@@ -28,6 +28,7 @@ func find(rv *Review, id string) *ReviewItem {
 }
 
 func TestReviewRanksByRisk(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, a, b, risk string
 	}{
@@ -54,6 +55,7 @@ func TestReviewRanksByRisk(t *testing.T) {
 // Losing the check for an empty list must bring up the division it protected,
 // though that line did not change.
 func TestReviewAsksAboutWhatACheckProtected(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	r.write(map[string]string{"src/order.ts": strings.Replace(orderTS, "  if (o.items.length === 0) return 0\n", "", 1)})
 	rv := r.review(Target{})
@@ -67,6 +69,7 @@ func TestReviewAsksAboutWhatACheckProtected(t *testing.T) {
 }
 
 func TestReviewOfOtherVersions(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	r.git("checkout", "-q", "-b", "feature")
 	bad := strings.Replace(orderTS, "  if (user.role !== 'admin') return false\n", "", 1)
@@ -109,6 +112,7 @@ func TestReviewOfOtherVersions(t *testing.T) {
 // What a pull request says must not become links, mentions or HTML in the
 // comment about it.
 func TestMarkdownIsInert(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"if x == `a` then <img src=x> @team":   "if x == `a` then &lt;img src=x&gt; @\u200bteam",
 		"stray ` tick [a](http://b)":           "stray ' tick \\[a\\](http\u200b://b)",
@@ -128,6 +132,7 @@ func TestMarkdownIsInert(t *testing.T) {
 }
 
 func TestDelicateFiles(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	r.write(map[string]string{"db/migrations/002_drop.sql": "ALTER TABLE orders DROP COLUMN total;\n", ".github/workflows/x.yml": "on: push\n"})
 	text := r.review(Target{}).Text(10)
@@ -139,6 +144,7 @@ func TestDelicateFiles(t *testing.T) {
 }
 
 func TestCoverageReports(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for name, src := range map[string]string{
 		"lcov":      "TN:\nSF:/home/ci/shop/src/order.ts\nDA:3,1\nDA:4,0\nDA:5,0\nDA:7,2\nend_of_record\n",
@@ -177,6 +183,7 @@ func TestCoverageReports(t *testing.T) {
 // A local main branch that is behind origin must not pull other people's
 // merged work into the review of a pull request.
 func TestPullRequestUsesFreshBase(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	start := r.git("rev-parse", "HEAD")
 	r.commit("Someone else's work", map[string]string{"src/page.ts": "export const page = 2\n"})
@@ -201,6 +208,7 @@ func TestPullRequestUsesFreshBase(t *testing.T) {
 // Whoever writes the code also writes moor:ignore, so it must not hide what
 // matters most, and what it hides is counted.
 func TestIgnoreHasLimits(t *testing.T) {
+	t.Parallel()
 	key := "AKIA" + "QYLPMN5HFIQR7XYZ"
 	r := newRepo(t, orders())
 	r.write(map[string]string{
@@ -218,6 +226,7 @@ func TestIgnoreHasLimits(t *testing.T) {
 
 // A change must not loosen the rules it is checked against.
 func TestReviewUsesRulesFromBefore(t *testing.T) {
+	t.Parallel()
 	files := orders()
 	files[".moor/notes/use-the-logger.md"] = "---\ntype: rule\ntitle: Use the logger\nscope: src/**/*.ts\nforbid: console\\.log\nseverity: error\n---\n"
 	r := newRepo(t, files)
@@ -231,6 +240,7 @@ func TestReviewUsesRulesFromBefore(t *testing.T) {
 }
 
 func TestSecretsStayOutOfReviews(t *testing.T) {
+	t.Parallel()
 	key := "sk-ant-api03-" + "Ab1CdEf2GhIjKlMnOpQrStUvWx"
 	r := newRepo(t, orders())
 	r.write(map[string]string{"src/order.ts": strings.Replace(orderTS, "user.role !== 'admin'", "user.role !== '"+key+"'", 1)})
@@ -244,6 +254,7 @@ func TestSecretsStayOutOfReviews(t *testing.T) {
 }
 
 func TestMarkdownFileNamesAndRisk(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	name := "a\n\n[x](https://evil.example) @team.ts"
 	r.write(map[string]string{name: "export function zz() { return 1 }\n"})
@@ -252,12 +263,13 @@ func TestMarkdownFileNamesAndRisk(t *testing.T) {
 	if strings.Contains(md, "\n[x]") || strings.Contains(md, "`a\n") {
 		t.Errorf("the file name broke out of its code span:\n%s", md)
 	}
-	if lines := strings.SplitN(md, "\n", 3); len(lines) < 3 || lines[1] != "<!-- risk: low -->" {
+	if lines := strings.SplitN(md, "\n", 3); len(lines) < 3 || lines[1] != "<!-- risk: high -->" {
 		t.Errorf("the second line must carry the risk:\n%s", md)
 	}
 }
 
 func TestCoverageNeedsMoreThanAFileName(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "lcov.info")
 	os.WriteFile(file, []byte("SF:order.ts\nDA:3,1\nDA:4,0\nDA:5,0\nend_of_record\n"), 0o644)
 	r := newRepo(t, orders())

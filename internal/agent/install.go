@@ -17,10 +17,22 @@ var guide string
 //go:embed review.md
 var reviewCommand string
 
-const (
-	commandFile = ".claude/commands/moor-review.md"
-	commandMark = "<!-- Written by moorline."
-)
+// learnCommand is /moor-learn: turn history into lessons, with the user
+// deciding what to keep. areasCommand is /moor-areas: write the summaries.
+//
+//go:embed learn.md
+var learnCommand string
+
+//go:embed areas.md
+var areasCommand string
+
+var commands = []struct{ file, text string }{
+	{".claude/commands/moor-review.md", reviewCommand},
+	{".claude/commands/moor-learn.md", learnCommand},
+	{".claude/commands/moor-areas.md", areasCommand},
+}
+
+const commandMark = "<!-- Written by moorline."
 
 const (
 	beginMark = "<!-- moorline:begin -->"
@@ -100,24 +112,26 @@ func Install(root string, names []string, remove bool) ([]string, error) {
 			if err := write(".claude/settings.json", func(old []byte) ([]byte, error) { return editHooks(old, remove) }); err != nil {
 				return wrote, err
 			}
-			if err := write(commandFile, func(old []byte) ([]byte, error) { return editCommand(old, remove), nil }); err != nil {
-				return wrote, err
+			for _, c := range commands {
+				if err := write(c.file, func(old []byte) ([]byte, error) { return editCommand(old, c.text, remove), nil }); err != nil {
+					return wrote, err
+				}
 			}
 		}
 	}
 	return wrote, nil
 }
 
-// editCommand writes or removes the review command, and leaves one that
-// somebody made their own.
-func editCommand(old []byte, remove bool) []byte {
+// editCommand writes or removes a slash command, and leaves one that somebody
+// made their own.
+func editCommand(old []byte, text string, remove bool) []byte {
 	if old != nil && !strings.Contains(string(old), commandMark) {
 		return old
 	}
 	if remove {
 		return nil
 	}
-	return []byte(reviewCommand)
+	return []byte(text)
 }
 
 func editGuide(old string, remove bool) ([]byte, error) {

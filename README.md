@@ -9,7 +9,7 @@ moorline splits the problem in two:
 - **What the code can say, moorline reads itself.** Files, symbols, callers, tests, which files change together, and the words your commits use for each file. There is nothing to write and nothing to keep up to date.
 - **What the code cannot say, you write as a note, moored to the code it is about.** Each note carries a fingerprint of that code. When the code changes, the note is marked, and the agent is told not to rely on it until someone confirms it.
 
-It is one binary of about 3.5 MB with no dependencies, no server, no database and no API key. Your code never leaves your machine.
+It is one binary of about 5 MB with no dependencies, no server, no database and no API key. Your code never leaves your machine.
 
 ```console
 $ moor review --pr 42
@@ -82,8 +82,8 @@ Your own text and settings in those files stay as they are, and `moor uninstall`
 flowchart LR
     Code["Your code"] --> Map
     Log["git history"] --> Map
-    Map["Code map<br/>(cached in .git)"] --> C["context, impact, show"]
-    Notes["Notes in .moor/<br/>with fingerprints"] --> C
+    Map["Code map<br/>(cached in .git)"] --> C["context, read, area,<br/>impact, show"]
+    Notes["Notes, lessons and summaries<br/>in .moor/, with fingerprints"] --> C
     Map --> K["plan, check, review, peers"]
     Notes --> K
     C --> Agent["AI agent<br/>(hooks, MCP or CLI)"]
@@ -92,7 +92,7 @@ flowchart LR
 
 ### Find the right place
 
-`moor context "<request>"` takes the request in plain words and returns the files, symbols, tests and notes that matter, within a token budget.
+`moor context "<request>"` takes the request in plain words and returns the files, functions, tests and notes that matter, within a token budget. It ranks functions across the whole project, so a file that holds most of the answer gets most of the room.
 
 ```console
 $ moor context --budget 400 "binding fails for nested form slices in multipart upload"
@@ -104,6 +104,12 @@ binding/form_mapping.go  (matches form, slices, multipart; past commits use thes
   L245-321 func setByForm(value reflect.Value, field reflect.StructField, ...
   tests: binding/form_mapping_test.go, binding/form_mapping_benchmark_test.go
 ```
+
+### Read only what matters
+
+`moor read "<request>"` prints the code itself: the functions that fit best in full, long ones cut down to the lines that matter, and the rest by name, within 4,000 tokens or the `--budget` you give. The best of what did not fit is named. Keys, private keys and passwords are hidden, as far as they can be recognised.
+
+It sends nothing twice. Code that an agent's session has seen, and that did not change since, not even in a comment, is named and not printed again. `--fresh` prints everything and remembers nothing. That is for subagents, which share their parent's session but cannot see what it saw. The session comes from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets, or from `--session`; without one, everything is printed every time. After Claude Code compacts a conversation, everything may be sent again.
 
 `moor show <Symbol>` prints one definition with its callers and notes, so nobody has to open a 1,600-line file for 20 lines.
 
@@ -126,7 +132,7 @@ binding/form_mapping.go  (matches form, slices, multipart; past commits use thes
 | errors that get lost | a removed or emptied `catch`, an unchecked `err`, a dropped `await`, a missing `close()` |
 | places that were missed | callers of a changed function, uses of a removed field, code that handles every status but the new one |
 | tests that got weaker | tests that were skipped, removed, or check less |
-| things that should not ship | keys and passwords (never printed), merge conflicts, debugger stops, settings nobody documented |
+| things that should not ship | keys and passwords (reported, but not printed), merge conflicts, debugger stops, settings nobody documented |
 | project rules and notes | lines that break a rule, files that must change together, notes that may be untrue now |
 | new code that repeats old code | even when it was renamed |
 
@@ -149,6 +155,8 @@ With a coverage report (lcov, Go, Cobertura or JaCoCo) it also names the new lin
 
 **Several models are better than one.** `moor install claude` adds the command `/moor-review`. It rates the change, suggests models that fit the risk, lets you pick, starts one independent reviewer per model, and then checks each finding against the code before it reports anything.
 
+Each reviewer starts from a **review pack**, not from whole files. `moor review --pack` prints each changed function with its change marked, the lines that call it, its tests, the questions about it, and what the project learned before, the riskiest first. Changes that do not fit into the budget are listed by name, or counted by file or folder when there are very many; binary files are listed too. What the author of the change wrote into the project's notes is shown as their claim, apart from what the project knew before. At the end, `/moor-review` asks which confirmed problems to keep as lessons, and which wrong findings to remember as dismissed.
+
 ### On every pull request
 
 ```yaml
@@ -168,7 +176,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: subbumachunuru/moorline@v0.2.0
+      - uses: subbumachunuru/moorline@v0.3.0
         # with:
         #   fail-on: critical
 ```
@@ -221,6 +229,16 @@ The bank API takes up to 40s, so refund() only queues the job.
 
 Rules can use `scope` (which paths), `forbid` (a regular expression for added lines), `require` (a file that must change too), `on: bugfix` or `on: always` (when to show it), and `severity: error`. Old code is never reported, only lines you add.
 
+### Build up a memory of the project
+
+Notes also hold what the project learned the hard way, and what each part of it is for.
+
+**Lessons from history.** `moor learn` finds past fixes, reverts and changes whose messages explain what broke and why, and whose code still exists. With Claude Code, `/moor-learn` turns them into short drafts and asks you which ones to keep. A draft is not used for anything until you approve it, and a commit that you turn down does not come back.
+
+**Lessons from reviews.** A confirmed problem can become a note of type `lesson`. It is shown to whoever plans, changes or reviews that code. A finding that was wrong can become a note of type `dismissed`, with the reason. Reviewers see it, and a `moor check` warning of that kind stays silent until the code changes. Errors, secrets and project rules cannot be dismissed. A dismissal about a function with overloads holds until any of them changes. In a review, neither can anything that the change under review dismisses itself: it is shown with the reason it gives.
+
+**What each part is for.** `moor area` splits the project into areas, and `moor area <folder>` prints one: a short summary, its entry points, what uses it, bugs fixed there and its notes. Only the summary is written by hand, or by your agent with `/moor-areas`. It is marked stale when the area gains or loses a file or a public name, and not at every edit. `moor context` adds its first sentence.
+
 ### With Claude Code, it happens by itself
 
 Hooks add context to each request, speak up after an edit only when there is something new to say (such as a check that just went away), and hold the agent back at the end once if there is an `error`. Nothing is repeated within a session, edits are never blocked, and the hooks do nothing for a teammate who has not installed moorline.
@@ -232,10 +250,30 @@ Three measures, all of which you can run on your own repo. The first eight proje
 | | Fresh projects | Tuned on |
 | --- | --- | --- |
 | Planted mistakes that `moor check` sees (`moor eval --mistakes`) | 95% of 2,335 | 96% of 2,688 |
-| Accepted commits that get no warning (`moor eval --checks`) | 88% of 800 | 89% of 1,000 |
+| Accepted commits that get no warning (`moor eval --checks`) | 89% of 800 | 89% of 1,000 |
 | **Real past bug fixes, undone, that it flags** | **16% of 700** | **13% of 804** |
 
 Read the last row twice. Planted mistakes are the kinds the checks look for. Most real bugs are wrong ideas, not missing checks, and no rule can see those. So `moor check` is a cheap net for a certain kind of slip, and `moor review` tells reviewers where to look. Neither replaces a review, which is why `/moor-review` puts independent models on top and then checks what they say.
+
+## Does it save tokens, and is it still right?
+
+The question is the message of a past commit, and the answer is the functions that commit changed. The map is rebuilt from the commit before, so it cannot look ahead. Run `moor eval` to see it for your own repo. These are averages over the same projects as above, with up to 40 commits each:
+
+| | Tokens | Right functions named, fresh projects | Tuned on |
+| --- | --- | --- | --- |
+| `moor context` as the prompt hook uses it | 630 | 75% | 72% |
+| `moor context` | 870 | 79% | 79% |
+| `moor read` | 3,800 | 81%, and 55% in full | 80%, and 56% in full |
+| The right files, read whole | 8,600 (fresh), 10,700 | 100% | 100% |
+
+- Before version 0.3, `moor context` named 51% of the right functions in about 720 tokens.
+- An agent that opens the top five files whole reads about 31,000 tokens on the fresh projects.
+- Review packs for 358 past commits took less than a tenth of the tokens of the changed files, about 2,700 against 29,000. No changed line of text was missing: each was in the pack, or its file was in the list of what did not fit.
+- Commit messages often name what they changed. Real requests are vaguer, so expect lower numbers for them.
+- "In full" is a hard measure: the exact functions that were changed, with nothing to go by but a commit message.
+- Matching the words inside function bodies, and each function's own past commits, did not help, so they were left out.
+
+**Does an agent do better work with it?** That is the question that counts, and it has **not** been measured yet. `moor eval --agent claude --test "<your test command>"` is there to do so. It takes past bug fixes whose tests fail before the fix and pass after it, lets the agent fix each one with and without moorline, and compares solved tasks, tokens and cost. It works in copies outside your working tree. Both sides may edit files and run that test command, and nothing else but `moor` for the one side; settings of your own computer are left out, and the side without moorline gets a copy from which it was removed. Runs that were cut off do not count towards cost. The agent starts only with `--yes`: signed in with a subscription, it takes from your plan's limits, and with an API key or extra usage it is billed. `--max-cost` limits each run, to 1 dollar at API prices unless you say otherwise.
 
 ## Does it find the right files?
 
@@ -260,7 +298,6 @@ What this does and does not show:
 
 - Commit history helps most. The code graph adds only a point or two to ranking. Its real job is `impact`, `check` and `peers`.
 - Commit messages are written after the work, by people who know the code. Real requests are vaguer, so expect lower numbers.
-- It measures finding files. Whether agents then finish more tasks, or cost less, has **not** been measured yet.
 
 Speed, on okhttp (800 files, 146,000 lines) on a MacBook Air: 0.7 s for the first run and 0.4 s after that. On flask, the hook that runs on each prompt takes about 0.04 s.
 
@@ -269,13 +306,14 @@ Speed, on okhttp (800 files, 146,000 lines) on a MacBook Air: 0.7 s for the firs
 - **Languages.** Go, JavaScript, TypeScript, Python, Java, Kotlin, C# and Rust are read symbol by symbol. Other text files are searched by their words only.
 - **Callers are read from source, not from a compiler.** Reflection, dependency injection, config and heavily dynamic code are invisible. moorline prefers to miss a link rather than invent one, so treat an empty list as "none found", not "none exist".
 - **A finding is a lead, not a verdict.** moorline cannot know what a change was meant to do. An empty report does not mean that the change is right.
+- **Lessons are only as good as their reasons.** `moor learn` finds messages that explain something. It cannot tell whether the explanation is right, which is why you approve each one.
 - **One repo at a time.** It does not link services across repos.
 - **Windows** builds are produced but have not been tested.
 - **Notes are instructions to an agent.** Review changes to `.moor/notes/` as carefully as changes to `CLAUDE.md`.
 
 ## Credits
 
-The problem moorline works on, and the ideas of surfacing notes when a request matches them and of making parallel sessions aware of each other, come from [neurolane](https://github.com/ankur-dm/neurolane) by ankur-dm. moorline shares no code with it and takes a different route: neurolane has agents write and maintain a full map as a graph of notes, with change lanes tied to branches, while moorline derives the map and keeps notes for the rest. neurolane also maps connections between services and has a benchmark that runs real agents, which moorline does not.
+The problem moorline works on, and the ideas of surfacing notes when a request matches them and of making parallel sessions aware of each other, come from [neurolane](https://github.com/ankur-dm/neurolane) by ankur-dm. moorline shares no code with it and takes a different route: neurolane has agents write and maintain a full map as a graph of notes, with change lanes tied to branches, while moorline derives the map and keeps notes for the rest. neurolane also maps connections between services, which moorline does not, and has a benchmark that runs real agents. moorline has one too since version 0.3, but no results to show yet.
 
 ## Develop
 
@@ -289,8 +327,8 @@ go run ./cmd/moor help
 | `internal/lang` | turns source into symbols, uses and fingerprints, and compares two versions of a function |
 | `internal/index` | links them into a graph, reads history, ranks files |
 | `internal/notes` | note files and their state |
-| `internal/work` | context, impact, plan, check, review and peers |
-| `internal/agent` | hooks, MCP server and installer |
+| `internal/work` | context, read, impact, plan, check, review, packs, areas, lessons and peers |
+| `internal/agent` | hooks, MCP server, slash commands, session memory and installer |
 | `internal/evalx` | the benchmarks |
 | `internal/view` | the interactive map (`moor view`) |
 

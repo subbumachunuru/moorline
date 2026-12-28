@@ -58,3 +58,22 @@ func TestGlob(t *testing.T) {
 		}
 	}
 }
+
+func TestLessonFieldsSurviveSaving(t *testing.T) {
+	in := "---\ntype: dismissed\ntitle: Never empty\nanchor: a.ts#f sig=1 body=2\nsource: review of 1a2b3c4d5\nfinding: guard\nstatus: draft\n---\n\nThe caller checks.\n"
+	n, err := Parse("never-empty", in)
+	if err != nil || n.String() != in || !n.Draft || n.Finding != "guard" {
+		t.Fatalf("%v\n%s", err, n)
+	}
+	for name, text := range map[string]string{
+		"dismissed without a reason":  "---\ntype: dismissed\ntitle: t\nanchor: a.ts\n---\n",
+		"dismissed without an anchor": "---\ntype: dismissed\ntitle: t\n---\n\nwhy\n",
+		"area without a folder":       "---\ntype: area\ntitle: t\nanchor: a.ts\n---\n",
+		"area that is too long":       "---\ntype: area\ntitle: t\nanchor: a/\n---\n\n" + strings.Repeat("x", MaxSummary+1) + "\n",
+		"unknown status":              "---\ntitle: t\nstatus: approved\n---\n",
+	} {
+		if _, err := Parse("x", text); err == nil {
+			t.Errorf("accepted: %s", name)
+		}
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"testing"
 )
 
+const reviewFile = ".claude/commands/moor-review.md"
+
 func setup(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -200,7 +202,7 @@ func TestInstallKeepsWhatIsThereAndUninstallRestoresIt(t *testing.T) {
 			t.Errorf("%s after uninstall:\n%s", p, got)
 		}
 	}
-	for _, p := range []string{"AGENTS.md", "GEMINI.md", ".mcp.json", ".cursor/mcp.json", commandFile} {
+	for _, p := range []string{"AGENTS.md", "GEMINI.md", ".mcp.json", ".cursor/mcp.json", reviewFile} {
 		if _, err := os.Stat(filepath.Join(dir, p)); err == nil {
 			t.Errorf("%s was left behind", p)
 		}
@@ -212,16 +214,16 @@ func TestReviewCommand(t *testing.T) {
 	if _, err := Install(dir, []string{"claude"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if s := read(t, dir, commandFile); !strings.HasPrefix(s, "---\ndescription:") || !strings.Contains(s, "$ARGUMENTS") {
+	if s := read(t, dir, reviewFile); !strings.HasPrefix(s, "---\ndescription:") || !strings.Contains(s, "$ARGUMENTS") {
 		t.Error("not a command Claude Code can read:", s)
 	}
 	mine := "my own way to review\n"
-	write(t, dir, map[string]string{commandFile: mine})
+	write(t, dir, map[string]string{reviewFile: mine})
 	for _, remove := range []bool{false, true} {
 		if _, err := Install(dir, []string{"claude"}, remove); err != nil {
 			t.Fatal(err)
 		}
-		if read(t, dir, commandFile) != mine {
+		if read(t, dir, reviewFile) != mine {
 			t.Error("changed a command that somebody made their own")
 		}
 	}

@@ -51,6 +51,36 @@ func (p *Project) isAsync(name string) bool {
 	return len(ids) > 0
 }
 
+var embedRE = regexp.MustCompile("^\\s*\\*?(?:\\w+\\.)?(\\w+)\\s*(?:`.*`)?\\s*(?://.*)?$")
+
+// inherits reports whether a type still has a member because it embeds or
+// extends a type that has it.
+func (p *Project) inherits(file int, s *lang.Symbol, member string) bool {
+	var from []string
+	if f := p.Ix.Files[file]; f.Lang == "go" {
+		src, err := p.File(f.Path)
+		if err != nil {
+			return false
+		}
+		lines := strings.Split(string(src), "\n")
+		for i := s.Line; i < min(s.End, len(lines)); i++ { // between the braces
+			if m := embedRE.FindStringSubmatch(lines[i]); m != nil {
+				from = append(from, m[1])
+			}
+		}
+	} else if _, bases, ok := strings.Cut(s.Sig, s.Name); ok {
+		from = regexp.MustCompile(`\w+`).FindAllString(bases, -1)
+	}
+	for _, name := range from {
+		for _, id := range p.Ix.Named(name) {
+			if t := p.Ix.Syms[id]; (t.Kind == "class" || t.Kind == "type") && has(t.Members, member) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // missedPlaces follows changes to types: a field that went away but is still
 // used, and a new value that code handling the other values does not know.
 func (p *Project) missedPlaces(d *Delta) []Finding {
@@ -86,6 +116,9 @@ func (p *Project) missedPlaces(d *Delta) []Finding {
 			}
 			gone, more := minus(o.Members, s.Members), minus(s.Members, o.Members)
 			for _, m := range gone {
+				if p.inherits(fi, s, m) {
+					continue
+				}
 				if left := p.usesMember(fi, s, m); len(left) > 0 {
 					out = append(out, Finding{Level: "warn", Kind: "missed", Path: f, Line: s.Line, Sym: s.Qual(),
 						Text: fmt.Sprintf("%s no longer has %s, but it is still used by: %s", s.Name, m, some(left, 5))})
@@ -183,7 +216,7 @@ func (p *Project) partialHandlers(f string, file int, typ string, line int, old,
 		}
 		var lits map[string]map[string]int
 		if quoted {
-			b, err := p.Read(g.Path)
+			b, err := p.File(g.Path)
 			if err != nil {
 				continue
 			}
@@ -229,37 +262,14 @@ func (p *Project) partialHandlers(f string, file int, typ string, line int, old,
 		Text: fmt.Sprintf("%s gained %s. This code handles the other values but not that: %s", typ, strings.Join(more, ", "), some(left, 5))}}
 }
 
-var secretRE = []struct {
-	name string
-	re   *regexp.Regexp
-}{
-	{"an AWS access key", regexp.MustCompile(`\b(AKIA|ASIA)[A-Z0-9]{16}\b`)},
-	{"a GitHub token", regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})`)},
-	{"an Anthropic key", regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{20,}`)},
-	{"an OpenAI key", regexp.MustCompile(`\bsk-(proj-)?[A-Za-z0-9_-]{32,}`)},
-	{"a Slack token", regexp.MustCompile(`\bxox[abprs]-[A-Za-z0-9-]{20,}`)},
-	{"a Google API key", regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{35}`)},
-	{"a live Stripe key", regexp.MustCompile(`\b[rs]k_live_[A-Za-z0-9]{20,}`)},
-	{"a private key", regexp.MustCompile(`-----BEGIN ([A-Z]+ )?PRIVATE KEY-----`)},
-}
-
 var (
 	passwordRE = regexp.MustCompile(`(?i)(passw(?:or)?d|secret|api_?key|auth_?token|access_?token|private_?key)["']?\s*(?::=|=>|[:=])\s*["']([^"'\s]{12,})["']`)
 	fakeRE     = regexp.MustCompile(`(?i)example|sample|dummy|fake|placeholder|changeme|your[_-]|xxxx|\$\{|<|process\.env|test|\*\*\*|0{8}|1234`)
 	debugRE    = regexp.MustCompile(`^\s*(debugger;?|breakpoint\(\)|binding\.pry|(import pdb;? ?)?pdb\.set_trace\(\))\s*$`)
 )
 
-// HideSecrets replaces anything that looks like a key or a password, so
-// that no message can print one, wherever its text came from.
-func HideSecrets(s string) string {
-	for _, k := range secretRE {
-		s = k.re.ReplaceAllString(s, "(hidden)")
-	}
-	return passwordRE.ReplaceAllStringFunc(s, func(m string) string {
-		v := passwordRE.FindStringSubmatch(m)[2]
-		return strings.Replace(m, v, "(hidden)", 1)
-	})
-}
+// HideSecrets replaces anything that looks like a key or a password.
+func HideSecrets(s string) string { return lang.HideSecrets(s) }
 
 // leftovers looks for things that should never be committed.
 func leftovers(d *Delta, added map[string][]gitx.Line) []Finding {
@@ -276,19 +286,19 @@ func leftovers(d *Delta, added map[string][]gitx.Line) []Finding {
 				out = append(out, Finding{Level: level, Kind: kind, Path: f, Line: l.N, Text: text})
 			}
 			known := false
-			for _, s := range secretRE {
-				if m := s.re.FindString(l.Text); m != "" && !strings.Contains(strings.ToUpper(m), "EXAMPLE") {
+			for _, s := range lang.Secrets {
+				if m := s.RE.FindString(l.Text); m != "" && !strings.Contains(strings.ToUpper(m), "EXAMPLE") {
 					// The secret itself is never printed.
 					level := "error"
-					if sample && s.name == "a private key" {
+					if sample && s.Name == "a private key" {
 						level = "info" // tests of TLS code need keys
 					}
-					found(level, "secret", "this looks like "+s.name+". Remove it, and replace it wherever it is in use")
+					found(level, "secret", "this looks like "+s.Name+". Remove it, and replace it wherever it is in use")
 					known = true
 					break
 				}
 			}
-			if m := passwordRE.FindStringSubmatch(l.Text); !known && !sample && m != nil && !fakeRE.MatchString(l.Text) && varied(m[2]) {
+			if m := passwordRE.FindStringSubmatch(l.Text); !known && !sample && m != nil && !fakeRE.MatchString(l.Text) && lang.Varied(m[2]) {
 				found("warn", "secret", "a "+strings.ToLower(m[1])+" seems to be written into the file. Should it come from the environment?")
 			}
 			if strings.HasPrefix(l.Text, "<<<<<<< ") {
@@ -303,20 +313,6 @@ func leftovers(d *Delta, added map[string][]gitx.Line) []Finding {
 		}
 	}
 	return out
-}
-
-// varied tells a random value from a word or a path.
-func varied(s string) bool {
-	digits, letters, distinct := 0, 0, map[rune]bool{}
-	for _, r := range s {
-		distinct[r] = true
-		if r >= '0' && r <= '9' {
-			digits++
-		} else if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
-			letters++
-		}
-	}
-	return digits >= 2 && letters >= 4 && len(distinct) >= 8 && !strings.ContainsAny(s, "/ .(")
 }
 
 var (
@@ -428,12 +424,16 @@ const ignoreMark = "moor:ignore"
 func (p *Project) dropIgnored(fs []Finding) []Finding {
 	lines := map[string][]string{}
 	out := fs[:0]
-	silenced := 0
+	silenced, dismissed := 0, 0
 	for _, f := range fs {
-		if f.Path != "" && f.Line > 0 && f.Level != "error" && f.Kind != "secret" && f.Kind != "rule" {
+		if p.dismissal(f) != nil {
+			dismissed++
+			continue
+		}
+		if f.Path != "" && f.Line > 0 && !serious(f) {
 			l, ok := lines[f.Path]
 			if !ok {
-				if b, err := p.Read(f.Path); err == nil && strings.Contains(string(b), ignoreMark) {
+				if b, err := p.File(f.Path); err == nil && strings.Contains(string(b), ignoreMark) {
 					l = strings.Split(string(b), "\n")
 				}
 				lines[f.Path] = l
@@ -444,6 +444,9 @@ func (p *Project) dropIgnored(fs []Finding) []Finding {
 			}
 		}
 		out = append(out, f)
+	}
+	if dismissed > 0 {
+		out = append(out, Finding{Level: "info", Kind: "ignored", Text: fmt.Sprintf("%d %s dismissed before, with a reason, and the code did not change since: moor note list", dismissed, plural(dismissed, "finding was", "findings were"))})
 	}
 	if silenced > 0 {
 		out = append(out, Finding{Level: "info", Kind: "ignored", Text: fmt.Sprintf("%d %s silenced with %s", silenced, plural(silenced, "finding was", "findings were"), ignoreMark)})

@@ -108,12 +108,9 @@ func code(p string) bool {
 	return l != "" && l != "text" && !lang.IsTest(p)
 }
 
-// Run evaluates up to max recent commits, after skipping the newest skip.
-func Run(r *gitx.Repo, max, skip int) (*Result, error) {
-	head := r.Head()
-	if head == "" {
-		return nil, fmt.Errorf("this repository has no commits yet")
-	}
+// pick chooses past commits that can serve as questions: a message that says
+// something, and a few changed code files.
+func pick(r *gitx.Repo, head string, max, skip int) ([]gitx.LogEntry, error) {
 	log, err := r.Log(head, (max+skip)*8)
 	if err != nil {
 		return nil, err
@@ -136,6 +133,19 @@ func Run(r *gitx.Repo, max, skip int) (*Result, error) {
 		if picked = append(picked, c); len(picked) == max {
 			break
 		}
+	}
+	return picked, nil
+}
+
+// Run evaluates up to max recent commits, after skipping the newest skip.
+func Run(r *gitx.Repo, max, skip int) (*Result, error) {
+	head := r.Head()
+	if head == "" {
+		return nil, fmt.Errorf("this repository has no commits yet")
+	}
+	picked, err := pick(r, head, max, skip)
+	if err != nil {
+		return nil, err
 	}
 	res := &Result{Scores: make([]Score, len(methods))}
 	for i, m := range methods {

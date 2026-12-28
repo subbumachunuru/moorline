@@ -18,8 +18,14 @@ import (
 type Project struct {
 	Repo     *gitx.Repo
 	Ix       *index.Index
-	Notes    []*notes.Note
+	Notes    []*notes.Note // in use: decisions, rules, gotchas, concepts and lessons
 	NoteErrs []error
+	// Dismissed are review findings that were checked and found wrong.
+	Dismissed []*notes.Note
+	early     []*notes.Note          // dismissals that the change under review adds
+	claims    map[string]bool        // ids of all notes that it adds
+	Areas     map[string]*notes.Note // folder -> its summary
+	Drafts    []*notes.Note          // not used for anything until approved
 	// Commit is what is being looked at, or "" for the working tree.
 	Commit string
 }
@@ -43,12 +49,41 @@ func load(dir, commit string, ix func(*gitx.Repo) (*index.Index, error)) (*Proje
 		return nil, err
 	}
 	p := &Project{Repo: r, Ix: x, Commit: commit}
-	p.Notes, p.NoteErrs = notes.Load(r.Root)
+	p.setNotes(notes.Load(r.Root))
 	return p, nil
 }
 
-// Read returns a file as it is in the version being looked at.
-func (p *Project) Read(file string) ([]byte, error) {
+func (p *Project) setNotes(all []*notes.Note, errs []error) {
+	p.Notes, p.Dismissed, p.Drafts, p.Areas, p.NoteErrs = nil, nil, nil, map[string]*notes.Note{}, errs
+	for _, n := range all {
+		switch {
+		case n.Draft:
+			p.Drafts = append(p.Drafts, n)
+		case n.Type == notes.Dismissed:
+			p.Dismissed = append(p.Dismissed, n)
+		case n.Type == notes.Area:
+			p.Areas[strings.TrimSuffix(n.Anchors[0].Target, "/")] = n
+		default:
+			p.Notes = append(p.Notes, n)
+		}
+	}
+}
+
+// Forget drops everything somebody wrote about the project.
+func (p *Project) Forget() { p.setNotes(nil, nil) }
+
+// AllNotes lists every note, whatever its role.
+func (p *Project) AllNotes() []*notes.Note {
+	all := append(append(append([]*notes.Note(nil), p.Notes...), p.Dismissed...), p.Drafts...)
+	for _, n := range p.Areas {
+		all = append(all, n)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	return all
+}
+
+// File returns a file as it is in the version being looked at.
+func (p *Project) File(file string) ([]byte, error) {
 	if p.Commit == "" {
 		return p.Repo.Read(file)
 	}

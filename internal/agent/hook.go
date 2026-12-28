@@ -12,7 +12,7 @@ import (
 	"github.com/subbumachunuru/moorline/internal/work"
 )
 
-const promptBudget = 900
+const promptBudget = 700
 
 type hookInput struct {
 	Session    string `json:"session_id"`
@@ -68,10 +68,11 @@ func (h *hookInput) start(out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	s := openSession(p.Repo, h.Session)
 	if h.Source == "compact" || h.Source == "clear" {
 		// The agent no longer has what it was told, so it may be told again.
-		s.Notes, s.Told = map[string]bool{}, map[string]bool{}
+		forgetAll(p.Repo)
+		s := openSession(p.Repo, h.Session)
+		s.Told = map[string]bool{}
 		s.save()
 	}
 	var b strings.Builder
@@ -95,13 +96,12 @@ func (h *hookInput) prompt(out io.Writer) error {
 		return err
 	}
 	s := openSession(p.Repo, h.Session)
-	c := p.Context(q, promptBudget, s.Notes)
+	c := p.Context(q, promptBudget, &s.Seen)
 	if c.Text == "" {
 		return nil
 	}
-	for _, n := range c.Notes {
-		s.Notes[n] = true
-	}
+	s.AddNotes(c.Notes)
+	s.AddListed(p, c.Syms)
 	s.save()
 	return tell(out, h.Event, "[moorline] Possible starting points for this request. Ignore them if they do not fit.\n"+c.Text)
 }

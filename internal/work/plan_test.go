@@ -6,6 +6,7 @@ import (
 )
 
 func TestPlan(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	r.commit("Fix refund of an order that was paid twice", map[string]string{"src/order.ts": orderTS + "export const version = 2\n"})
 	r.commit("fix typo in order docs", map[string]string{"src/order.ts": orderTS + "export const version = 3\n"})
@@ -36,6 +37,7 @@ func TestPlan(t *testing.T) {
 }
 
 func TestMovedFileIsComparedWithItsOldVersion(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, orders())
 	r.write(map[string]string{"src/order.ts": "", "src/shop/order.ts": strings.Replace(orderTS, "  if (user.role !== 'admin') return false\n", "", 1)})
 	got := r.check()

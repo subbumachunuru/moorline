@@ -1,7 +1,7 @@
 ---
 type: gotcha
 title: Evaluation must never see the commit it is testing
-anchor: internal/index/commit.go#At sig=1d2500a744 body=6c3a9c4c84
+anchor: internal/index/commit.go#At sig=1d2500a744 body=1c8b05b51f
 terms: benchmark, leak
 ---
 

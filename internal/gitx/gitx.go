@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Repo is one working tree.
@@ -231,6 +232,191 @@ func (r *Repo) Log(rev string, max int, extra ...string) ([]LogEntry, error) {
 	return log, nil
 }
 
+// Message is a commit's whole message.
+type Message struct{ Hash, Parent, Date, Subject, Body string }
+
+// Messages reads the messages of up to max non-merge commits, newest first.
+func (r *Repo) Messages(rev string, max int) ([]Message, error) {
+	out, err := r.Run("log", "--no-merges", "-z", "--format=%H%x02%P%x02%cs%x02%s%x02%b", "-n", strconv.Itoa(max), rev, "--")
+	if err != nil {
+		return nil, err
+	}
+	var ms []Message
+	for _, rec := range splitZ(out) {
+		if f := strings.SplitN(rec, "\x02", 5); len(f) == 5 {
+			parent, _, _ := strings.Cut(f[1], " ")
+			ms = append(ms, Message{f[0], parent, f[2], f[3], strings.TrimSpace(f[4])})
+		}
+	}
+	return ms, nil
+}
+
+// DiffLine is one line of a file as a diff shows it: ' ' kept, '+' added or
+// '-' removed. N is its line in the new version; for a removed line, the
+// line that now stands in its place.
+type DiffLine struct {
+	Op   byte
+	N    int
+	Text string
+}
+
+// Whole returns each changed file line by line, with what was added and
+// removed marked, between two commits or up to the working tree when to is
+// "". Files that git treats as binary are left out.
+func (r *Repo) Whole(from, to string, files []string) (map[string][]DiffLine, error) {
+	res := map[string][]DiffLine{}
+	if len(files) == 0 {
+		return res, nil
+	}
+	want := map[string]bool{}
+	for _, f := range files {
+		want[f] = true
+	}
+	// The files are picked from the output: thousands of them would not fit
+	// on a command line.
+	out, err := r.diff(from, to, "-U1000000000")
+	if err != nil {
+		return nil, err
+	}
+	file, n, body := "", 0, false
+	was := ""
+	for _, l := range strings.Split(string(out), "\n") {
+		if !body || strings.HasPrefix(l, "diff --git ") {
+			// Inside a hunk every line starts with ' ', '+', '-' or '\\'.
+			switch {
+			case strings.HasPrefix(l, "diff --git "):
+				file, was, body = "", "", false
+			case strings.HasPrefix(l, "--- "):
+				was = unquote(strings.TrimSuffix(l[4:], "\t"))
+			case strings.HasPrefix(l, "+++ "):
+				if file = unquote(strings.TrimSuffix(l[4:], "\t")); file == "/dev/null" {
+					file = was
+				}
+			case strings.HasPrefix(l, "@@ "):
+				n, _ = hunkStart(l)
+				n, body = max(n, 1), true
+			}
+			continue
+		}
+		if l == "" || l[0] == '\\' || !want[file] {
+			continue
+		}
+		res[file] = append(res[file], DiffLine{l[0], n, strings.TrimSuffix(l[1:], "\r")})
+		if l[0] != '-' {
+			n++
+		}
+	}
+	if to != "" {
+		return res, nil
+	}
+	more, err := r.Untracked()
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range more {
+		if !want[f] {
+			continue
+		}
+		b, err := r.Read(f)
+		if err != nil || !IsText(b) {
+			continue
+		}
+		for i, t := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+			res[f] = append(res[f], DiffLine{'+', i + 1, strings.TrimSuffix(t, "\r")})
+		}
+	}
+	return res, nil
+}
+
+// diff compares two commits, or a commit and the working tree when to is "".
+// What git takes for binary is compared again as text when it is text: a line
+// in .gitattributes or one odd byte must not hide code from a review.
+func (r *Repo) diff(from, to, context string) (string, error) {
+	revs := []string{from}
+	if to != "" {
+		revs = append(revs, to)
+	}
+	args := append([]string{"-c", "diff.suppressBlankEmpty=false", "diff", context, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-prefix"}, revs...)
+	out, err := r.Run(append(args, "--")...)
+	if err != nil || !strings.Contains(out, "\nBinary files ") {
+		return out, err
+	}
+	stat, err := r.Run(append(append([]string{"diff", "--numstat", "--no-ext-diff", "--no-textconv", "--no-renames", "-z"}, revs...), "--")...)
+	if err != nil {
+		return "", err
+	}
+	var hidden []string
+	for _, l := range splitZ(stat) {
+		if f, ok := strings.CutPrefix(l, "-\t-\t"); ok && r.textAt(from, to, f) {
+			hidden = append(hidden, f)
+		}
+	}
+	for len(hidden) > 0 { // a few hundred at a time fit on a command line
+		n := min(200, len(hidden))
+		more, err := r.Run(append(append(append([]string{"--literal-pathspecs"}, args...), "--text", "--"), hidden[:n]...)...)
+		if err != nil {
+			return "", err
+		}
+		out += "\n" + more
+		hidden = hidden[n:]
+	}
+	return out, nil
+}
+
+// textAt reports whether a changed file is text in every version it has.
+func (r *Repo) textAt(from, to, f string) bool {
+	if strings.ContainsAny(f, "\n\r") {
+		return true // git cat-file cannot name it, so show it rather than not
+	}
+	names := []string{from + ":" + f}
+	if to != "" {
+		names = append(names, to+":"+f)
+	}
+	blobs, err := r.Blobs(names)
+	if err != nil {
+		return false
+	}
+	found := false
+	for _, n := range names {
+		if b, ok := blobs[n]; ok {
+			if !IsText(b) {
+				return false
+			}
+			found = true
+		}
+	}
+	if to == "" {
+		if b, err := r.Read(f); err == nil {
+			return IsText(b)
+		} else if !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return found
+}
+
+// IsText tells text from binary data. A few odd bytes do not make a file
+// binary, or one of them in a comment would hide the rest from a review.
+func IsText(b []byte) bool {
+	n := bytes.Count(b, []byte{0})
+	if n == 0 {
+		return true
+	}
+	if n*10 >= len(b) {
+		return false
+	}
+	if utf8.Valid(b) {
+		return true
+	}
+	plain := 0
+	for _, c := range b {
+		if c >= ' ' && c < 0x7f || c == '\t' || c == '\n' || c == '\r' {
+			plain++
+		}
+	}
+	return plain*10 > len(b)*8
+}
+
 // Changed lists files that differ between two commits, or between a commit
 // and the working tree (new files included) when to is "".
 func (r *Repo) Changed(from, to string) ([]string, error) {
@@ -269,11 +455,7 @@ type Line struct {
 // Added returns the lines each file gained between two commits, or between
 // a commit and the working tree when to is "".
 func (r *Repo) Added(from, to string) (map[string][]Line, error) {
-	args := []string{"diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--no-prefix", from}
-	if to != "" {
-		args = append(args, to)
-	}
-	out, err := r.Run(append(args, "--")...)
+	out, err := r.diff(from, to, "-U0")
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +485,7 @@ func (r *Repo) Added(from, to string) (map[string][]Line, error) {
 	}
 	for _, f := range more {
 		b, err := r.Read(f)
-		if err != nil || bytes.IndexByte(b, 0) >= 0 {
+		if err != nil || !IsText(b) {
 			continue
 		}
 		for i, t := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {

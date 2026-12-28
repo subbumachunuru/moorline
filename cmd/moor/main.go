@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/subbumachunuru/moorline/internal/agent"
 	"github.com/subbumachunuru/moorline/internal/evalx"
@@ -29,14 +30,17 @@ const usage = `moor: a code map for AI agents, read from your code and git histo
 
 Find your way
   moor context "<request>"     the files, symbols and notes that matter for a request
+  moor read "<request>"        the code itself: the functions that matter, within a token limit
   moor show <Symbol|path>      one definition, who uses it, and its notes
   moor impact <Symbol|path>    what a change would reach, and the tests to run
+  moor area [folder]           what a part of the project is for; without a folder, list them
   moor overview                the shape of the project
 
 Find the corner cases
   moor plan "<feature>"        what to get right, before any code is written
   moor review [branch|commit]  rate a change, and say where to look and what to ask
   moor review --pr <number>    the same for a pull request, without checking it out
+  moor review --pack           the changed code with callers, tests and lessons, for a reviewer
 
 Finish the change
   moor check                   removed checks, lost errors, flipped limits, missed places,
@@ -44,8 +48,10 @@ Finish the change
   moor peers                   other branches and worktrees changing the same code
 
 Keep what the code cannot say
-  moor note add --type decision|rule|gotcha|concept --title "..." [--anchor path#Symbol]
-  moor note list | show <id> | verify <id> | rm <id>
+  moor note add --type decision|rule|gotcha|concept|lesson --title "..." [--anchor path#Symbol]
+  moor note list | show <id> | verify <id> | approve <id> | rm <id>
+  moor learn                   past commits that explain what broke here, to make lessons of
+  moor area <folder> --save "<summary>"
 
 Set up
   moor init                    create .moor/ and connect agents found here
@@ -57,10 +63,12 @@ Look closer
   moor eval                    score moorline on this repo's own history
   moor eval --checks           how often moor check speaks up about past commits
   moor eval --mistakes         plant mistakes in this code and count those it sees
+  moor eval --agent claude --test "<command>"
+                               let an agent fix past bugs with and without moorline
   moor view                    write an interactive map and print where it is
   moor version
 
-Add --json to context, plan, review, impact, check and peers for machines, and -h for a command's options.
+Add --json to context, read, area, learn, plan, review, impact, check and peers for machines, and -h for a command's options.
 `
 
 // errFindings makes check exit with 1 without printing more.
@@ -139,7 +147,7 @@ func run(args []string, out io.Writer) error {
 		}
 		return nil
 	case "context":
-		budget := fs.Int("budget", 1500, "most tokens to print")
+		budget := fs.Int("budget", work.ContextBudget, "most tokens to print")
 		asJSON := fs.Bool("json", false, "print JSON")
 		pos, err := parse(fs, args)
 		if err != nil {
@@ -161,6 +169,122 @@ func run(args []string, out io.Writer) error {
 			return nil
 		}
 		fmt.Fprint(out, c.Text)
+		return nil
+	case "read":
+		budget := fs.Int("budget", work.ReadBudget, "most tokens to print")
+		fresh := fs.Bool("fresh", false, "print code again that this session has seen")
+		session := fs.String("session", os.Getenv("CLAUDE_CODE_SESSION_ID"), "agent session, so that nothing is sent twice")
+		asJSON := fs.Bool("json", false, "print JSON")
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) == 0 {
+			return errors.New(`say what you need, for example: moor read "how refunds are calculated"`)
+		}
+		if *budget < 200 {
+			return errors.New("--budget must be at least 200")
+		}
+		p, err := open()
+		if err != nil {
+			return err
+		}
+		text := agent.ReadCode(p.Project, strings.Join(pos, " "), *budget, *session, *fresh)
+		if *asJSON {
+			return printJSON(out, map[string]any{"text": text, "tokens": work.Tokens(text)})
+		}
+		if text == "" {
+			text = "Nothing in this project matches those words.\n"
+		}
+		fmt.Fprint(out, text)
+		return nil
+	case "area", "areas":
+		save := fs.String("save", "", "write this summary for the area; use - to read it from stdin")
+		asJSON := fs.Bool("json", false, "print JSON")
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		p, err := open()
+		if err != nil {
+			return err
+		}
+		if len(pos) == 0 {
+			if *save != "" {
+				return errors.New("name the area to write the summary for")
+			}
+			as := p.AreaList()
+			if *asJSON {
+				return printJSON(out, as)
+			}
+			for _, a := range as {
+				fmt.Fprintf(out, "%-8s %4d files %6d lines  %s\n", a.State, a.Files, a.Lines, a.Path)
+			}
+			return nil
+		}
+		if len(pos) > 1 {
+			return errors.New("name one area")
+		}
+		a, err := p.AreaPage(p.local(pos[0]))
+		if err != nil {
+			return err
+		}
+		if *save != "" {
+			if *save == "-" {
+				b, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					return err
+				}
+				*save = string(b)
+			}
+			n, err := agent.SaveArea(p.Project, a.Path, *save)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Saved %s/%s.md\n", notes.Dir, n.ID)
+			return nil
+		}
+		if *asJSON {
+			return printJSON(out, a)
+		}
+		fmt.Fprint(out, a.Text())
+		return nil
+	case "learn":
+		n := fs.Int("n", 6, "how many past commits to show")
+		skip := fs.Bool("skip", false, "never show the named commits again")
+		asJSON := fs.Bool("json", false, "print JSON")
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		p, err := open()
+		if err != nil {
+			return err
+		}
+		if *skip {
+			if len(pos) == 0 {
+				return errors.New("name the commits to skip")
+			}
+			if err := p.Skip(pos); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Skipped %d.\n", len(pos))
+			return nil
+		}
+		if len(pos) > 0 {
+			return fmt.Errorf("unexpected %q", pos[0])
+		}
+		cs, err := p.Learn(*n)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			if cs == nil {
+				cs = []work.Candidate{}
+			}
+			return printJSON(out, cs)
+		}
+		fmt.Fprint(out, work.LearnText(cs))
 		return nil
 	case "show":
 		pos, err := parse(fs, args)
@@ -259,12 +383,14 @@ func run(args []string, out io.Writer) error {
 		asJSON := fs.Bool("json", false, "print JSON")
 		failOn := fs.String("fail-on", "", "exit with 1 from this risk up: medium, high or critical")
 		asMarkdown := fs.Bool("markdown", false, "print a pull request comment")
+		pack := fs.Bool("pack", false, "print the changed code with all a reviewer needs to judge it")
+		budget := fs.Int("budget", work.PackBudget, "with --pack, most tokens to print")
 		pos, err := parse(fs, args)
 		if err != nil {
 			return err
 		}
-		if *asJSON && *asMarkdown {
-			return errors.New("choose --json or --markdown, not both")
+		if *asJSON && *asMarkdown || *pack && (*asJSON || *asMarkdown) {
+			return errors.New("choose one of --json, --markdown and --pack")
 		}
 		bad := false
 		fs.Visit(func(f *flag.Flag) { bad = bad || f.Name == "pr" && t.PR <= 0 })
@@ -282,11 +408,20 @@ func run(args []string, out io.Writer) error {
 		if len(pos) == 1 {
 			t.Rev = pos[0]
 		}
-		_, rv, err := work.Reviewed(".", t)
+		if *pack && *budget < work.PackLeast {
+			return fmt.Errorf("--budget must be at least %d", work.PackLeast)
+		}
+		p, rv, err := work.Reviewed(".", t)
 		if err != nil {
 			return err
 		}
 		switch {
+		case *pack:
+			text, err := p.Pack(rv, *budget)
+			if err != nil {
+				return err
+			}
+			fmt.Fprint(out, text)
 		case *asJSON:
 			if err := printJSON(out, rv); err != nil {
 				return err
@@ -375,8 +510,18 @@ func run(args []string, out io.Writer) error {
 		checks := fs.Bool("checks", false, "count what moor check says about past commits, most of it false alarms")
 		mistakes := fs.Bool("mistakes", false, "plant mistakes in this code, one at a time, and count those moor check sees")
 		show := fs.String("show", "", "with --checks, list every finding of this kind")
+		var o evalx.AgentOptions
+		fs.StringVar(&o.Command, "agent", "", "let this agent (claude) fix past bugs with and without moorline, and compare. It uses your plan's limits or your API credits")
+		fs.StringVar(&o.Test, "test", "", "with --agent, the command that runs this project's tests")
+		fs.StringVar(&o.Model, "model", "", "with --agent, the model to use")
+		fs.IntVar(&o.Tasks, "tasks", 5, "with --agent, how many bugs")
+		fs.Float64Var(&o.MaxCost, "max-cost", 1, "with --agent, most dollars for one run; each bug takes two runs")
+		yes := fs.Bool("yes", false, "with --agent, start it; without this it only says what it would do")
 		if _, err := parse(fs, args); err != nil {
 			return err
+		}
+		if o.Command != "" {
+			return agentTest(o, *yes, out)
 		}
 		if *mistakes {
 			return plant(*n, *misses, out)
@@ -488,7 +633,7 @@ func overview(p project, out io.Writer) {
 		dirs[d]++
 		fs = append(fs, f{x.Path, len(ix.Users[i]), ix.Hist.Commits[x.Path]})
 	}
-	fmt.Fprintf(out, "%s: %d files, %d symbols, %d notes\n", filepath.Base(p.Repo.Root), len(ix.Files), len(ix.Syms), len(p.Notes))
+	fmt.Fprintf(out, "%s: %d files, %d symbols, %d notes\n", filepath.Base(p.Repo.Root), len(ix.Files), len(ix.Syms), len(p.AllNotes()))
 	fmt.Fprintf(out, "Lines of code: %s\n", counts(langs, 6))
 	fmt.Fprintf(out, "Code files in: %s\n", counts(dirs, 10))
 	sort.SliceStable(fs, func(a, b int) bool { return fs[a].users > fs[b].users })
@@ -532,7 +677,7 @@ func counts(m map[string]int, n int) string {
 
 func note(args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("use: moor note add, list, show, verify or rm")
+		return errors.New("use: moor note add, list, show, verify, approve or rm")
 	}
 	sub, args := args[0], args[1:]
 	fs := flag.NewFlagSet("moor note "+sub, flag.ContinueOnError)
@@ -540,7 +685,7 @@ func note(args []string, out io.Writer) error {
 	var anchors, terms, on, forbid multi
 	if sub == "add" {
 		fs.StringVar(&n.ID, "id", "", "note id (default: made from the title)")
-		fs.StringVar(&n.Type, "type", "decision", "decision, rule, gotcha or concept")
+		fs.StringVar(&n.Type, "type", "decision", "decision, rule, gotcha, concept, lesson or dismissed")
 		fs.StringVar(&n.Title, "title", "", "one short sentence")
 		fs.StringVar(&n.Body, "body", "", "the why; use - to read it from stdin")
 		fs.StringVar(&n.Severity, "severity", "warn", "warn, or error to make moor check fail")
@@ -549,6 +694,9 @@ func note(args []string, out io.Writer) error {
 		fs.Var(&terms, "term", "another word people use for this (repeatable)")
 		fs.Var(&on, "on", "show it for every bugfix, or always")
 		fs.Var(&forbid, "forbid", "regular expression that added lines in scope must not match (repeatable)")
+		fs.StringVar(&n.Source, "source", "", "where a lesson comes from, such as a commit")
+		fs.StringVar(&n.Finding, "finding", "", "for dismissed: the kind of moor check finding this answers, such as guard")
+		fs.BoolVar(&n.Draft, "draft", false, "keep it out of use until it is approved")
 		fs.Var((*multi)(&n.Require), "require", "path or glob that must change when the scope changes (repeatable)")
 	}
 	pos, err := parse(fs, args)
@@ -597,17 +745,28 @@ func note(args []string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "Saved %s/%s.md\n", notes.Dir, checked.ID)
+	case "approve":
+		for _, id := range pos {
+			if err := agent.Approve(p.Project, id); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "Approved", id)
+		}
 	case "list":
-		if len(p.Notes) == 0 {
+		if len(p.AllNotes()) == 0 {
 			fmt.Fprintln(out, "No notes yet. Add one with moor note add.")
 		}
-		for _, n := range p.Notes {
-			fmt.Fprintf(out, "%-9s %-17s %s: %s\n", n.Type, n.State(p.Ix), n.ID, n.Title)
+		for _, n := range p.AllNotes() {
+			state := n.State(p.Ix).String()
+			if n.Draft {
+				state = "draft"
+			}
+			fmt.Fprintf(out, "%-9s %-17s %s: %s\n", n.Type, state, n.ID, n.Title)
 		}
 	case "show":
 		for _, id := range pos {
 			var found *notes.Note
-			for _, n := range p.Notes {
+			for _, n := range p.AllNotes() {
 				if n.ID == id {
 					found = n
 				}
@@ -733,6 +892,16 @@ func eval(n, skip int, misses bool, out io.Writer) error {
 	for _, s := range res.Scores {
 		fmt.Fprintf(out, "%-30s %8.0f%% %8.0f%% %8.0f%% %6.2f\n", s.Name, s.Recall5*100, s.Recall10*100, s.AnyIn5*100, s.MRR)
 	}
+	ss, count, err := evalx.Functions(r, n, skip, evalx.DefaultBudgets)
+	if err != nil {
+		return err
+	}
+	if count > 0 {
+		fmt.Fprintf(out, "\nThe functions those commits changed (%d commits):\n\n%-30s %9s %9s %9s\n", count, "", "named", "in full", "tokens")
+		for _, s := range ss {
+			fmt.Fprintf(out, "%-30s %8.0f%% %8.0f%% %9.0f\n", s.Name, s.Named*100, s.Full*100, s.Tokens)
+		}
+	}
 	if misses && len(res.Worst) > 0 {
 		fmt.Fprintln(out, "\nNothing right in the top ten for:")
 		for _, w := range res.Worst {
@@ -797,5 +966,67 @@ func plant(n int, misses bool, out io.Writer) error {
 		return err
 	}
 	line(*undone)
+	return nil
+}
+
+// agentTest compares an agent with itself, with and without moorline.
+func agentTest(o evalx.AgentOptions, yes bool, out io.Writer) error {
+	if o.Test == "" {
+		return errors.New(`--agent needs --test with the command that runs this project's tests, for example --test "go test ./..."`)
+	}
+	if o.Tasks < 1 || o.MaxCost <= 0 {
+		return errors.New("--tasks and --max-cost must be more than 0")
+	}
+	r, err := gitx.Open(".")
+	if err != nil {
+		return err
+	}
+	if o.Moor, err = os.Executable(); err != nil {
+		return err
+	}
+	o.Limit, o.Log = 15*time.Minute, out
+	fmt.Fprintln(out, "Looking for past bug fixes whose tests fail before the fix and pass after it.")
+	ts, err := evalx.AgentTasks(r, o)
+	if err != nil {
+		return err
+	}
+	if len(ts) == 0 {
+		return errors.New("found no past fix that its own tests can judge: is --test right for this project?")
+	}
+	if !yes {
+		fmt.Fprintf(out, "\nThis would run %s %d times, up to 40 turns each: every task once with moorline and once without. The agent changes copies of this project, and may run its tests there.\n\nWhat it uses depends on how %s is signed in. With a subscription, it takes from your plan's limits. With an API key, or once a plan's limits are used up and extra usage is on, it is billed: at most $%.2f in all, at API prices (--max-cost). Add --yes to start.\n", o.Command, 2*len(ts), o.Command, o.MaxCost*float64(2*len(ts)))
+		return nil
+	}
+	var runs []evalx.AgentRun
+	for i, t := range ts {
+		// Take turns at going first, so that neither side gains from a warm cache.
+		for _, moor := range []bool{i%2 == 0, i%2 != 0} {
+			run := evalx.Attempt(r, t, moor, o)
+			runs = append(runs, run)
+			b, err := json.Marshal(run)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "%s\n", b)
+		}
+	}
+	fmt.Fprintf(out, "\n%-18s %8s %12s %12s %10s %8s %7s\n", "", "solved", "new input", "cached", "output", "cost", "turns")
+	sides := evalx.Compare(runs)
+	for _, x := range sides {
+		name := map[bool]string{false: "without moorline", true: "with moorline"}[x.Moor]
+		fmt.Fprintf(out, "%-18s %5d/%-2d %12d %12d %10d %7.2f$ %7d\n", name, x.Solved, x.Tasks, x.Fresh, x.Cached, x.Output, x.Cost, x.Turns)
+	}
+	for _, x := range sides {
+		if x.Broken > 0 {
+			fmt.Fprintf(out, "%d runs %s stopped with an error or at a limit, as shown above.\n", x.Broken, map[bool]string{false: "without moorline", true: "with moorline"}[x.Moor])
+		}
+	}
+	if n := sides[0].Compared; n < len(ts) {
+		fmt.Fprintf(out, "Tokens, cost and turns are of the %d tasks that both sides finished.\n", n)
+	}
+	fmt.Fprintln(out, "Cost is what the API would charge. A subscription does not bill it.")
+	if len(ts) < 20 {
+		fmt.Fprintf(out, "\n%d tasks are few. A difference of one or two solved tasks is chance.\n", len(ts))
+	}
 	return nil
 }

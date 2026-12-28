@@ -101,6 +101,7 @@ export function unrelated() { return 1 }
 }
 
 func TestContextFindsCodeNotesAndTests(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, shop())
 	p := r.open()
 	n := &notes.Note{ID: "cents", Type: "rule", Severity: "warn", Title: "Money is whole cents", Body: "Floats lost pennies.",
@@ -126,12 +127,13 @@ func TestContextFindsCodeNotesAndTests(t *testing.T) {
 	if c := r.open().Context("refunding a customer", 60, nil); Tokens(c.Text) > 60 {
 		t.Errorf("over budget: %d tokens", Tokens(c.Text))
 	}
-	if c := r.open().Context("refunding a customer", 1000, map[string]bool{"cents": true}); strings.Contains(c.Text, "whole cents") {
+	if c := r.open().Context("refunding a customer", 1000, &Seen{Notes: map[string]bool{"cents": true}}); strings.Contains(c.Text, "whole cents") {
 		t.Error("repeated a note the session has seen")
 	}
 }
 
 func TestImpactFollowsReExports(t *testing.T) {
+	t.Parallel()
 	im, err := newRepo(t, shop()).open().Impact([]string{"refund"}, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -146,6 +148,7 @@ func TestImpactFollowsReExports(t *testing.T) {
 }
 
 func TestNoteStates(t *testing.T) {
+	t.Parallel()
 	src := shop()["src/refund.ts"]
 	cases := []struct {
 		name  string
@@ -182,6 +185,7 @@ func TestNoteStates(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
+	t.Parallel()
 	rule := "---\ntype: rule\ntitle: Use the logger\nscope: src/**/*.ts\nforbid: console\\.log\nseverity: error\n---\n"
 	require := "---\ntype: rule\ntitle: Log schema changes\nscope: src/db.ts\nrequire: CHANGELOG.md\n---\n"
 	long := "(rows: Row[]) {\n  const out = []\n  for (const r of rows) {\n    if (r.ok && r.total > 10) { out.push({ id: r.id, total: r.total * 2 }) }\n  }\n  return out.sort((a, b) => a.total - b.total).slice(0, 50)\n}\n"
@@ -225,6 +229,7 @@ func TestCheck(t *testing.T) {
 }
 
 func TestPeers(t *testing.T) {
+	t.Parallel()
 	base := shop()
 	src := base["src/refund.ts"]
 	r := newRepo(t, base)
@@ -275,6 +280,7 @@ func TestPeers(t *testing.T) {
 }
 
 func TestReadDoesNotFollowLinks(t *testing.T) {
+	t.Parallel()
 	r := newRepo(t, shop())
 	secret := filepath.Join(t.TempDir(), "secret.ts")
 	os.WriteFile(secret, []byte("export function topSecret() {}\n"), 0o644)
@@ -287,6 +293,7 @@ func TestReadDoesNotFollowLinks(t *testing.T) {
 }
 
 func TestRepoWithoutCommits(t *testing.T) {
+	t.Parallel()
 	r := &repo{t, t.TempDir()}
 	r.git("init", "-q", "-b", "main")
 	r.write(shop())

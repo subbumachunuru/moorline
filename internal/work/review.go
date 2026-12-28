@@ -29,6 +29,8 @@ type Review struct {
 	General   []Finding    `json:"general"` // findings about the change as a whole
 	Notes     []string     `json:"notes"`
 	Quiet     []string     `json:"low_risk"`
+
+	delta *Delta // what the change was read from
 }
 
 // ReviewItem is one changed piece of code.
@@ -48,7 +50,7 @@ type ReviewItem struct {
 
 // weight is how much each kind of finding adds to the risk.
 var weight = map[string]int{"secret": 60, "access": 45, "rule": 30, "errors": 20, "guard": 20, "await": 20, "missed": 20, "callers": 20,
-	"logic": 18, "boundary": 15, "cleanup": 15, "leftover": 15, "test": 10, "copy": 5, "require": 10, "env": 5, "stale-note": 5}
+	"logic": 18, "boundary": 15, "cleanup": 15, "leftover": 15, "test": 10, "copy": 5, "require": 10, "env": 5, "stale-note": 5, "name": 40}
 
 var topics = []struct {
 	name  string
@@ -72,6 +74,7 @@ var delicate = []struct {
 	{regexp.MustCompile(`(?i)(^|/)(migrations?|migrate|alembic)/.*\.(sql|py|rb|js|ts|go|kt|java)$|\.sql$`), "changes the database", "Can the old version of the code run while this is applied, can it be undone, and how long does it lock a large table?", 25},
 	{regexp.MustCompile(`(^|/)\.github/workflows/|(^|/)\.gitlab-ci|(^|/)Jenkinsfile`), "changes the build or release", "Which secrets can this reach, and can a pull request from a stranger start it?", 15},
 	{regexp.MustCompile(`\.(tf|tfvars)$|(^|/)(k8s|helm|charts|deploy)/`), "changes what runs in production", "Does applying this replace or delete anything that holds data?", 20},
+	{regexp.MustCompile(`(^|/)\.gitattributes$`), "changes how git shows files", "Does it hide files from diffs and reviews? -diff, binary and linguist-generated all do.", 15},
 	{regexp.MustCompile(`(^|/)(Dockerfile|docker-compose)[^/]*$`), "changes the container", "Are versions fixed, and does it still run without root?", 8},
 	{regexp.MustCompile(`(^|/)(package\.json|go\.mod|requirements[^/]*\.txt|pyproject\.toml|Cargo\.toml|pom\.xml|build\.gradle(\.kts)?)$`), "may change what the project depends on", "Is every new package needed, maintained, and the one you meant rather than a lookalike name?", 8},
 }
@@ -90,15 +93,16 @@ func (p *Project) Review(base string, cov *Coverage) (*Review, error) {
 	if edited, before := p.notesEdited(base); len(edited) > 0 {
 		// A change must not loosen the rules it is checked against. New
 		// notes only add rules, so they are left alone.
-		p.Notes, p.NoteErrs = notes.LoadTexts(before)
+		p.setNotes(notes.LoadTexts(before))
 		rv.General = append(rv.General, Finding{Level: "warn", Kind: "rules-edited",
 			Text: "this change edits the project's notes or rules: " + some(edited, 6) + ". It was checked against them as they were before. Review that edit on its own."})
 	}
+	early := p.addedHere(base)
 	items := map[string]*ReviewItem{}
 	item := func(id, path string, line int, change string) *ReviewItem {
 		it := items[id]
 		if it == nil {
-			it = &ReviewItem{ID: id, Path: path, Line: line, Change: change}
+			it = &ReviewItem{ID: lang.ShowPath(id), Path: path, Line: line, Change: change}
 			items[id] = it
 		}
 		return it
@@ -144,6 +148,15 @@ func (p *Project) Review(base string, cov *Coverage) (*Review, error) {
 			rv.General = append(rv.General, f)
 			continue
 		}
+		for _, n := range early {
+			if keep := p.Dismissed; f.Kind == n.Finding {
+				p.Dismissed = []*notes.Note{n}
+				if p.dismissal(f) != nil {
+					f.Text += " (this change dismisses it: " + n.Title + ")"
+				}
+				p.Dismissed = keep
+			}
+		}
 		id := f.Path
 		if f.Sym != "" {
 			id += "#" + f.Sym
@@ -175,17 +188,31 @@ func (p *Project) Review(base string, cov *Coverage) (*Review, error) {
 		if questions[it.Path] == nil {
 			questions[it.Path] = p.questions(it.Path, d, items, added[it.Path])
 		}
+		for _, n := range about(p.Notes, it.ID) {
+			if n.Type == notes.Lesson && !p.claims[n.ID] {
+				it.Score += 5
+				it.Questions = append(it.Questions, "Lesson from before: "+lang.Short(n.Title, 160)+" ("+n.ID+")")
+			}
+		}
 		_, sym, _ := strings.Cut(it.ID, "#")
 		qs := questions[it.Path][sym]
 		it.Questions = append(it.Questions, qs[:min(4, len(qs))]...)
 		it.Score += 2 * min(4, len(qs))
 	}
 	p.sum(rv, items)
+	for i := range rv.Items {
+		rv.Items[i].Path = lang.ShowPath(rv.Items[i].Path)
+	}
+	rv.delta = d
 	rv.fill()
 	for _, n := range p.Notes {
 		for _, f := range d.Files {
 			if n.AnchoredIn(f) || (len(n.Scope) > 0 && n.Covers(f)) {
-				rv.Notes = append(rv.Notes, n.Title+" ("+n.ID+")")
+				t := lang.Short(n.Title, 160) + " (" + n.ID + ")"
+				if p.claims[n.ID] {
+					t += " [added by this change]"
+				}
+				rv.Notes = append(rv.Notes, t)
 				break
 			}
 		}
@@ -193,8 +220,8 @@ func (p *Project) Review(base string, cov *Coverage) (*Review, error) {
 	return rv, nil
 }
 
-// notesEdited lists the files in .moor that a change edits or removes, and
-// the notes as they were at base.
+// notesEdited lists the notes that a change edits or removes, and all notes
+// as they were at base.
 func (p *Project) notesEdited(base string) (edited []string, before map[string]string) {
 	files, err := p.Repo.Changed(base, p.Commit)
 	if err != nil {
@@ -204,29 +231,77 @@ func (p *Project) notesEdited(base string) (edited []string, before map[string]s
 	if err != nil {
 		return nil, nil
 	}
-	had := map[string]bool{}
 	before = map[string]string{}
 	var blobs []string
 	for _, e := range es {
-		had[e.Path] = true
 		if dir, name := path.Split(e.Path); dir == notes.Dir+"/" && strings.HasSuffix(name, ".md") {
 			before[name] = e.Blob
 			blobs = append(blobs, e.Blob)
 		}
 	}
+	var changed []string
 	for _, f := range files {
-		if strings.HasPrefix(f, ".moor/") && had[f] {
-			edited = append(edited, f)
+		if dir, name := path.Split(f); dir == notes.Dir+"/" && before[name] != "" && name != "README.md" {
+			changed = append(changed, f)
 		}
 	}
-	if len(edited) == 0 {
+	if len(changed) == 0 {
 		return nil, nil
 	}
 	text, _ := p.Repo.Blobs(blobs)
 	for name, blob := range before {
 		before[name] = string(text[blob])
 	}
+	// The summary of an area takes no part in a review, so it can be reworded
+	// freely, as long as it does not turn into something else.
+	area := func(name, text string) bool {
+		n, err := notes.Parse(strings.TrimSuffix(name, ".md"), text)
+		return err == nil && n.Type == notes.Area
+	}
+	for _, f := range changed {
+		now, err := p.File(f)
+		if name := path.Base(f); area(name, before[name]) && (err != nil || area(name, string(now))) {
+			continue
+		}
+		edited = append(edited, f)
+	}
 	return edited, before
+}
+
+// addedHere finds the notes that the change itself adds. Its dismissals are
+// taken out of use and returned: the author of a change must not clear their
+// own findings, but a reviewer should see the reason they give. Other new
+// notes are remembered as claims, so that nobody takes them for something the
+// project knew before. New rules count, because they only ask for more.
+func (p *Project) addedHere(base string) []*notes.Note {
+	p.early, p.claims = nil, map[string]bool{}
+	files, err := p.Repo.Changed(base, p.Commit)
+	if err != nil {
+		return nil
+	}
+	es, err := p.Repo.Tree(base)
+	if err != nil {
+		return nil
+	}
+	had := map[string]bool{}
+	for _, e := range es {
+		had[e.Path] = true
+	}
+	for _, f := range files {
+		if dir, name := path.Split(f); dir == notes.Dir+"/" && !had[f] {
+			p.claims[strings.TrimSuffix(name, ".md")] = true
+		}
+	}
+	var old []*notes.Note
+	for _, n := range p.Dismissed {
+		if p.claims[n.ID] {
+			p.early = append(p.early, n)
+		} else {
+			old = append(old, n)
+		}
+	}
+	p.Dismissed = old
+	return p.early
 }
 
 // fill replaces missing lists, so that JSON readers get [] and not null.
@@ -266,7 +341,7 @@ func (p *Project) ownSubjects(base string) map[string]bool {
 	m := map[string]bool{}
 	if out, err := p.Repo.Run("log", "--format=%s", base+".."+to); err == nil {
 		for _, l := range strings.Split(out, "\n") {
-			m[l] = true
+			m[lang.Clean(l)] = true
 		}
 	}
 	return m
@@ -478,7 +553,7 @@ func (p *Project) sum(rv *Review, items map[string]*ReviewItem) {
 var kindName = map[string]string{"secret": "may hold a secret", "access": "an access check changed", "rule": "breaks a project rule", "errors": "handles errors differently",
 	"guard": "an early exit went away", "await": "something is no longer awaited", "missed": "other code was not updated", "callers": "callers were not updated",
 	"logic": "a condition was turned around", "boundary": "a limit moved", "cleanup": "a cleanup went away", "leftover": "something was left behind", "test": "tests cover less",
-	"copy": "repeats existing code", "require": "a file that should change too did not", "env": "needs a new setting", "stale-note": "a note may be untrue now", "partner": "usually changes with another file"}
+	"copy": "repeats existing code", "require": "a file that should change too did not", "env": "needs a new setting", "name": "a file name is made to deceive", "stale-note": "a note may be untrue now", "partner": "usually changes with another file"}
 
 // Text renders a review for a terminal or an agent. max limits the items.
 func (rv *Review) Text(max int) string {

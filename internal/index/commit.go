@@ -29,7 +29,7 @@ func At(r *gitx.Repo, commit string, pc *ParseCache) (*Index, error) {
 	var ids []string
 	pc.mu.Lock()
 	for _, e := range tree {
-		if lang.Detect(e.Path) == "" {
+		if lang.Detect(e.Path) == "" || !lang.Plain(e.Path) {
 			continue
 		}
 		if f, ok := pc.files[e.Blob+e.Path]; ok {
@@ -47,7 +47,7 @@ func At(r *gitx.Repo, commit string, pc *ParseCache) (*Index, error) {
 	}
 	for _, e := range need {
 		var f *lang.File
-		if b, ok := blobs[e.Blob]; ok && len(b) <= 512<<10 && !isBinary(b) {
+		if b, ok := blobs[e.Blob]; ok && len(b) <= 512<<10 && gitx.IsText(b) {
 			f = lang.Parse(e.Path, b)
 			files = append(files, f)
 		}

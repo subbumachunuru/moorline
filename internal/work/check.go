@@ -25,7 +25,7 @@ type Finding struct {
 func (f Finding) String() string {
 	at := ""
 	if f.Path != "" {
-		at = f.Path
+		at = lang.ShowPath(f.Path)
 		if f.Line > 0 {
 			at += fmt.Sprintf(":%d", f.Line)
 		}
@@ -118,8 +118,13 @@ func (p *Project) checkDelta(d *Delta, added map[string][]gitx.Line, one bool) [
 			add(Finding{Level: "error", Kind: "bad-note", Text: e.Error()})
 		}
 	}
+	for _, f := range d.Files {
+		if !lang.Plain(f) {
+			add(Finding{Level: "warn", Kind: "name", Path: f, Text: "the name of this file holds characters that cannot be seen, such as a line break. Is it meant to deceive?"})
+		}
+	}
 	for i := range out {
-		out[i].Text = HideSecrets(out[i].Text)
+		out[i].Text = lang.Visible(HideSecrets(out[i].Text))
 	}
 	out = p.dropIgnored(out)
 	rank := map[string]int{"error": 0, "warn": 1, "info": 2}
